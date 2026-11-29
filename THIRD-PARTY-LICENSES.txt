@@ -140,7 +140,7 @@ ctor-proc-macro 0.0.7  |  Apache-2.0 OR MIT  |  [3] [40]
 ctr 0.10.1  |  MIT OR Apache-2.0  |  [4] [55]
 ctr 0.9.2  |  MIT OR Apache-2.0  |  [4] [55]
 ctutils 0.4.8  |  Apache-2.0 OR MIT  |  [4] [83]
-curve25519-dalek 5.0.0  |  BSD-3-Clause  |  [84]
+curve25519-dalek 5.1.0  |  BSD-3-Clause  |  [84]
 curve25519-dalek-derive 0.1.1  |  MIT/Apache-2.0  |  [3] [4]
 darling 0.23.0  |  MIT  |  [85]
 darling_core 0.23.0  |  MIT  |  [85]
@@ -6457,11 +6457,12 @@ DEALINGS IN THE SOFTWARE.
 
 
 ==============================================================================
-[84]  LICENSE of curve25519-dalek 5.0.0
+[84]  LICENSE of curve25519-dalek 5.1.0
 ==============================================================================
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
