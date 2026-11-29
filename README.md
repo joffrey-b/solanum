@@ -1,8 +1,8 @@
 <div align="center">
   <img src="app-logo.jpg" alt="Solanum logo" width="200" />
-  <h1>Solanum — Local-First SSH &amp; SFTP Client</h1>
-  <p><strong>A fast, secure SSH and SFTP client for Windows, macOS, Linux and Android — with an encrypted local vault and no cloud.</strong></p>
-  <p>Manage servers, edit remote files, forward ports, and sync folders from one native window. Built with Rust and Tauri.</p>
+  <h1>Solanum — Local-First SSH, SFTP &amp; RDP Client</h1>
+  <p><strong>A fast, secure SSH and SFTP client for Windows, macOS, Linux and Android, with remote desktops on the desktop — an encrypted local vault and no cloud.</strong></p>
+  <p>Manage servers, edit remote files, forward ports, sync folders and open remote desktops from one native window. Built with Rust and Tauri.</p>
   <p>
     <a href="https://github.com/joffrey-b/solanum/releases"><img alt="release" src="https://img.shields.io/github/v/release/joffrey-b/solanum?include_prereleases" /></a>
     <a href="https://github.com/joffrey-b/solanum/releases"><img alt="downloads" src="https://img.shields.io/github/downloads/joffrey-b/solanum/total" /></a>
@@ -14,7 +14,7 @@
 
 ---
 
-Solanum is a free, open-source SSH and SFTP client. Each server gets one tabbed window: terminal, file browser, port forwarding, folder mirror, server info and Docker. It replaces the usual PuTTY + WinSCP + tunnel manager stack, and runs on Windows, macOS, Linux and Android.
+Solanum is a free, open-source SSH and SFTP client. Each server gets one tabbed window: terminal, file browser, port forwarding, folder mirror, server info and Docker; a Windows or xrdp server opens its desktop in a tab. It replaces the usual PuTTY + WinSCP + tunnel manager + remote desktop client stack, and runs on Windows, macOS, Linux and Android.
 
 > **Local only.** No account, no cloud, no sync server, no telemetry. Everything you save stays in an encrypted file on your device.
 
@@ -27,7 +27,7 @@ Solanum is a free, open-source SSH and SFTP client. Each server gets one tabbed 
 - **One window per server**: terminal, SFTP, tunnels, folder mirror, Docker and live server info as tabs of the same session
 - **Many servers at once**: split view for two sessions side by side, a **Wall** that shows terminals from several servers in a grid, and **broadcast input** to type into several sessions at once
 - **Local shells** next to your SSH sessions: PowerShell, Command Prompt, WSL or Git Bash on Windows, your own shell on Linux and macOS
-- **Remote desktops** (desktop): Windows servers and xrdp over RDP in a tab, with NLA and the server's certificate pinned like a host key
+- **Remote desktops** (desktop): Windows servers and xrdp over RDP in a tab, with the clipboard, sound, a shared folder and up to four monitors, and the server's certificate pinned like a host key
 - **Network gear welcome**: Cisco switches and other devices that allow one channel per connection get a clean terminal session, old SHA-1 algorithms can be allowed for the servers that need them, and serial consoles open in a tab
 - **Encrypted vault**: your profiles are sealed with Argon2id and AES-256-GCM, on your device only
 - **Host import** from an OpenSSH config, PuTTY or MobaXterm: Add server → **Import hosts**
@@ -51,7 +51,7 @@ More screenshots are in [docs/screenshots](docs/screenshots).
 - **Run on connect**: commands typed into the first terminal when the server connects
 - **Autostart** servers when Solanum opens, and **Quick connect**: type an address and go (the server is added to your list for next time)
 - **Serial consoles** (desktop): a COM port or `/dev/tty*` device as a server or in Quick connect, with speed, data bits, parity, stop bits and flow control as in PuTTY, and **Send break**
-- **RDP** (desktop): a Windows server or xrdp as a server or in Quick connect; the desktop follows the tab (or keeps a size you choose) and stays sharp on a scaled screen, goes full screen with a ribbon of controls, shares the clipboard (text, pictures, and files with Ctrl+C / Ctrl+V), plays the server's sound, can share a folder (read-only unless you allow writing), gives the server up to four monitors (the others in windows of their own), can go through an SSH jump host, and connects again by itself after a network drop
+- **Remote desktops** (desktop): a Windows server or xrdp as a server or in Quick connect, see [Remote desktop](#remote-desktop-desktop)
 - **Import hosts** (Add server → Import hosts) from an OpenSSH config, PuTTY (`.reg`), MobaXterm (`.mxtsessions`) or a JSON list: each host's name, address, port and user, never a password or key
 - **Terminal only**, for devices that allow one channel per connection: Solanum recognises Cisco devices by itself and offers to remember any other, so SFTP, Info and Docker step aside instead of failing
 - **Local shell tabs** (desktop): your login shell or another from your system's list, PowerShell, PowerShell 7, Command Prompt, WSL or Git Bash on Windows. Each one asks first, in a system dialog
@@ -86,6 +86,26 @@ More screenshots are in [docs/screenshots](docs/screenshots).
 - **No half-written files**: transfers replace the target only once complete, keeping its permissions and owner
 - Permissions and owner editor (chmod / chown)
 - **Dedicated session**: SFTP and port forwarding can use an SSH connection of their own
+
+### Remote desktop (desktop)
+
+A Windows server, or a Linux one running xrdp, opens its desktop in a tab over RDP.
+
+<p align="center">
+  <img src="docs/screenshots/rdp.png" alt="A Windows Server desktop in a Solanum tab, with the buttons Ctrl+Alt+Del, Win, Alt+Tab, Task View, the previous and next virtual desktop, Full screen and Disconnect above it; File Explorer on the server lists the shared folder under Redirected drives and folders as Test on solanum" />
+</p>
+
+- The desktop takes the tab's size and follows it (or keeps a size you choose), sharp on a scaled screen
+- **Full screen** with a ribbon of controls (Ctrl+Alt+Enter); buttons for the keys your computer keeps for itself: Ctrl+Alt+Del, Win, Alt+Tab, Task View and the server's virtual desktops
+- **Clipboard both ways**: text, pictures, and files and folders with Ctrl+C / Ctrl+V
+- **Sound** from the server, and a **shared folder** the server sees as a drive, read-only unless you allow writing
+- **Up to four monitors**: the tab is the first, the others open in windows of their own
+- Through an **SSH jump host**, with best-picture, balanced or fastest settings for slow links; reconnects by itself after a network drop
+- The server's certificate is pinned on first use like a host key; your user name and password are sent only after you accept it
+
+<p align="center">
+  <img src="docs/screenshots/add-server-rdp.png" alt="An RDP server's settings: desktop size, Require NLA, Match this screen's scale, the clipboard, files in the clipboard, sound, monitors, a shared folder with writing allowed, performance and the jump host" width="300" />
+</p>
 
 ### Folder mirror (desktop)
 
@@ -178,7 +198,7 @@ The same Rust core, SSH stack and vault format as on the desktop, for phones, ta
 - Sessions and their tunnels stay open in the background, with a notification while a session tab is open. Back sends Solanum to the background; swiping it away from Recents ends its sessions. If they drop anyway, exempt Solanum from battery optimisation
 - Hidden from screenshots and the Recents preview by default (Settings > Terminal)
 - **Import** and **Export** go through Android's own file screens. Export is a phone profile's only backup: Android's backup is off for Solanum, and uninstalling it deletes its profiles
-- No folder mirror or local shell on Android
+- No folder mirror, local shell, serial console or remote desktop on Android
 
 ## Security
 
@@ -204,6 +224,10 @@ Solanum refuses SHA-1 algorithms by default (key exchange `diffie-hellman-group1
 ### Why are SFTP, Info and Docker greyed out on my switch or router?
 
 Some network devices allow one channel per connection, and the terminal uses it. Solanum recognises Cisco devices by what they announce, and any other such host when it refuses a second channel: the session stays a plain terminal and a notice offers to remember this. **Terminal only** in a server's settings does the same from the start.
+
+### My xrdp server refuses to connect. Why?
+
+Solanum requires Network Level Authentication by default, so your password is checked before the server starts a session, and a server cannot quietly do without it. xrdp does not offer it: edit the server and turn off **Require NLA**. Windows servers offer it; leave it on for them.
 
 ### Where are my profiles stored?
 
@@ -231,7 +255,7 @@ npm run tauri build        # build the installers
 
 [docs/BUILDING.md](docs/BUILDING.md) covers the Android build, signing an APK, the tests and CI.
 
-Built with React 18, TypeScript, Tailwind CSS and xterm.js for the window, and Rust, Tauri 2, russh, rusqlite, aes-gcm, argon2 and zstd underneath.
+Built with React 18, TypeScript, Tailwind CSS and xterm.js for the window, and Rust, Tauri 2, russh, IronRDP, rusqlite, aes-gcm, argon2 and zstd underneath.
 
 ## Contributing
 

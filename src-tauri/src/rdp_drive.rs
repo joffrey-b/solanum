@@ -81,6 +81,26 @@ fn checked_root_for(path: &str, data_dir: Option<&Path>, root_problem: impl Fn(&
     Ok(root)
 }
 
+/// The shared folder as IronRDP's Windows backend takes it: `C:\dir`.
+/// `checked_root` canonicalizes, which on Windows gives `\\?\C:\dir`, and the
+/// backend refuses that form, device paths and network paths ("must be an
+/// absolute path on a logical volume"). A folder on a network drive (`\\?\UNC\`)
+/// cannot be shared through it at all.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_backend_root(root: &Path) -> Result<PathBuf, String> {
+    let text = root.to_string_lossy();
+    if !text.starts_with(r"\\?\") {
+        return Ok(root.to_path_buf());
+    }
+    if text.starts_with(r"\\?\UNC\") {
+        return Err("A folder on a network drive cannot be shared: choose one on a drive of this computer.".into());
+    }
+    match crate::open_guard::simplify_verbatim(&text) {
+        Some(short) => Ok(PathBuf::from(short)),
+        None => Err("The shared folder's path is too long, or holds a name Windows reads another way: choose another folder.".into()),
+    }
+}
+
 /// IronRDP's native backend for `root` and the drive it announces.
 pub(crate) fn native_backend(root: &Path, writable: bool) -> Result<(Box<dyn RdpdrBackend>, Vec<(u32, String)>), String> {
     use ironrdp_rdpdr::backend::RdpdrBackendFactory as _;
@@ -93,6 +113,7 @@ pub(crate) fn native_backend(root: &Path, writable: bool) -> Result<(Box<dyn Rdp
     };
     #[cfg(windows)]
     let factory = {
+        let root = windows_backend_root(root)?;
         let drive = ironrdp_rdpdr_native::RedirectedDrive::new(DEVICE_ID, name, root, !writable).map_err(|e| failed(&e))?;
         ironrdp_rdpdr_native::WindowsRdpdrBackendFactory::new(drive)
     };
@@ -441,6 +462,39 @@ mod tests {
 
         assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"hello");
         assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// IronRDP's Windows backend gets `C:\dir`, never the `\\?\C:\dir` that
+    /// canonicalizing gives (1.1.0 on Windows: "redirected drive root must be
+    /// an absolute path on a logical volume"); a network drive is refused
+    /// with a sentence.
+    #[test]
+    fn windows_gets_the_shared_folder_as_a_drive_path() {
+        let root = |p: &str| windows_backend_root(Path::new(p));
+        assert_eq!(root(r"\\?\C:\Users\someone\Downloads").unwrap(), PathBuf::from(r"C:\Users\someone\Downloads"));
+        assert_eq!(root(r"\\?\D:\").unwrap(), PathBuf::from(r"D:\"));
+        assert_eq!(root(r"E:\data").unwrap(), PathBuf::from(r"E:\data"), "already short");
+        assert_eq!(root("/home/someone/share").unwrap(), PathBuf::from("/home/someone/share"), "other systems: unchanged");
+        assert!(root(r"\\?\UNC\nas\share\docs").unwrap_err().contains("network drive"));
+        let long = format!(r"\\?\C:\{}", "folder\\".repeat(40));
+        assert!(root(&long).unwrap_err().contains("too long"));
+        assert!(root(r"\\?\C:\data\trailing.").is_err(), "a name Windows reads another way");
+    }
+
+    /// On Windows, a folder goes through `checked_root` (canonical: the long
+    /// form) to IronRDP's real Windows backend, which takes it.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_shared_through_the_windows_backend() {
+        let dir = std::env::temp_dir().join(format!("solanum-drive-win-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = checked_root_for(dir.to_str().unwrap(), None, |_| None).unwrap();
+        assert!(root.to_string_lossy().starts_with(r"\\?\"), "canonicalize gives the long form: {root:?}");
+        for writable in [false, true] {
+            let (_backend, drives) = native_backend(&root, writable).expect("IronRDP's Windows backend takes the folder");
+            assert_eq!(drives, vec![(DEVICE_ID, drive_name(&dir))]);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

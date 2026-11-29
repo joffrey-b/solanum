@@ -1,6 +1,6 @@
 [package]
 name = "solanum"
-version = "1.1.0"
+version = "1.1.1"
 description = "Solanum SSH Client"
 authors = ["joffrey-b"]
 license = "GPL-3.0-only"
