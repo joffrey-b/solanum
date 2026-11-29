@@ -472,9 +472,14 @@ function readInvokeSites() {
     const code = blankStrings(src);
     const at = (i) => `${rel(file)}:${lineOf(src, i)}`;
     // Only `import { invoke } from "@tauri-apps/api/core"` and direct calls of
-    // it are understood; anything else could call a command unseen.
+    // it are understood; anything else could call a command unseen. `Channel`
+    // may come with it: it calls no command of Solanum's (an RDP session sends
+    // its pictures over one; Tauri fetches large messages through its own
+    // channel command, which no capability grants or needs to).
     for (const m of src.matchAll(/\bimport\s+([^;]*?)\s*from\s*["']@tauri-apps\/api\/core["']/g)) {
-      if (!/^\{\s*invoke\s*,?\s*\}$/.test(m[1].trim())) fail(`${at(m.index)}: import ${m[1].trim()} from @tauri-apps/api/core: only "import { invoke }" is understood by this check`);
+      const names = /^\{([^}]*)\}$/.exec(m[1].trim())?.[1].split(",").map((n) => n.trim()).filter(Boolean) ?? [];
+      const understood = names.includes("invoke") && names.every((n) => n === "invoke" || n === "Channel");
+      if (!understood) fail(`${at(m.index)}: import ${m[1].trim()} from @tauri-apps/api/core: only "import { invoke }" (and Channel) is understood by this check`);
     }
     for (const m of src.matchAll(/\bimport\s*\(\s*["']@tauri-apps\/api\/core["']/g)) fail(`${at(m.index)}: dynamic import of @tauri-apps/api/core`);
     for (const m of code.matchAll(/__TAURI_INTERNALS__\s*[.[]|__TAURI__\b/g)) fail(`${at(m.index)}: uses Tauri's IPC object directly`);

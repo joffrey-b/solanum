@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-capability.json",
+  "identifier": "rdp-monitor",
+  "description": "An RDP session's other monitors, each in a window of its own (labels rdp-monitor-*, opened from Rust by rdp_open_monitors). Such a window draws one monitor's part of the desktop and sends the pointer and the keys: it may go full screen and call only the commands in permissions/rdp-monitor-commands.toml, each of which accepts a call only from that monitor's own window. It has no event permission (events are app-wide: terminal output, login prompts) and no close or destroy (Tauri's window commands take any window's label): Rust detaches a monitor whose window closed and closes the windows when their session is disconnected or the profile locks. No profile or vault command reaches it, and the main window's capability does not apply to it.",
+  "windows": [
+    "rdp-monitor-*"
+  ],
+  "platforms": ["linux", "macOS", "windows"],
+  "permissions": [
+    "core:window:allow-set-fullscreen",
+    "rdp-monitor-commands"
+  ]
+}

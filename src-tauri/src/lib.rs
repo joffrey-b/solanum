@@ -45,6 +45,16 @@ mod terminal_io;
 mod local_shell;
 // Serial consoles: desktop only (Android has no serial ports an app may open).
 mod serial;
+// RDP sessions: desktop only for now.
+mod rdp;
+#[cfg(not(target_os = "android"))]
+mod rdp_clipboard;
+#[cfg(not(target_os = "android"))]
+mod rdp_sound;
+#[cfg(not(target_os = "android"))]
+mod rdp_drive;
+#[cfg(not(target_os = "android"))]
+mod rdp_files;
 mod local_path;
 // Android opens no files and starts no local shell, so most of it is unused there.
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -683,8 +693,12 @@ fn sweep_stale_temp_files(vault_path: &std::path::Path) {
 /// `legacy_algorithms`; `terminal_only`), and vaults of those schemas are
 /// still refused (`SCHEMA_BEHIND_BINARY`); 6 shipped with 1.0.0 and 1.0.1;
 /// 7 adds serial servers (`connection_type` and the `serial_*` columns,
-/// 1.0.2), upgraded from 6 by `SCHEMA_6_TO_7`.
-const SCHEMA_VERSION: i64 = 7;
+/// 1.0.2), upgraded from 6 by `SCHEMA_6_TO_7`; 8 adds RDP servers (the
+/// `rdp_*` columns), upgraded from 7 by `SCHEMA_7_TO_8`; 9 adds RDP's
+/// clipboard, performance and scale settings (`SCHEMA_8_TO_9`); 10 adds RDP's
+/// files in the clipboard, sound and shared folder (`SCHEMA_9_TO_10`); 11
+/// adds RDP's number of monitors (`SCHEMA_10_TO_11`).
+const SCHEMA_VERSION: i64 = 11;
 
 /// The oldest schema `migrate_vault` upgrades: the one 1.0.0 shipped.
 const FIRST_MIGRATED_SCHEMA: i64 = 6;
@@ -700,6 +714,37 @@ const SCHEMA_6_TO_7: &str = "ALTER TABLE servers ADD COLUMN connection_type TEXT
      ALTER TABLE servers ADD COLUMN serial_parity TEXT NOT NULL DEFAULT 'none';
      ALTER TABLE servers ADD COLUMN serial_stop_bits INTEGER NOT NULL DEFAULT 1;
      ALTER TABLE servers ADD COLUMN serial_flow TEXT NOT NULL DEFAULT 'none';";
+
+/// Schema 7 to 8: RDP servers (`connection_type = 'rdp'`). An RDP server keeps
+/// its address, port and login in the SSH columns, and these: the desktop size
+/// (0 x 0 fits the tab) and whether NLA is required. The defaults are what a
+/// new RDP server gets, and change nothing for the others. No CHECK
+/// constraints: `save_server` validates (`rdp::RdpSettings`).
+const SCHEMA_7_TO_8: &str = "ALTER TABLE servers ADD COLUMN rdp_width INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE servers ADD COLUMN rdp_height INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE servers ADD COLUMN rdp_nla INTEGER NOT NULL DEFAULT 1;";
+
+/// Schema 8 to 9: an RDP server's clipboard sharing (on), performance preset
+/// (`balanced`) and whether a desktop that fits the tab follows the screen's
+/// scale (on). The defaults are what a new RDP server gets. No CHECK
+/// constraints: `save_server` validates (`rdp::RdpSettings`).
+const SCHEMA_8_TO_9: &str = "ALTER TABLE servers ADD COLUMN rdp_clipboard INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE servers ADD COLUMN rdp_performance TEXT NOT NULL DEFAULT 'balanced';
+     ALTER TABLE servers ADD COLUMN rdp_hidpi INTEGER NOT NULL DEFAULT 1;";
+
+/// Schema 9 to 10: an RDP server's files in the clipboard (on), sound (on),
+/// shared folder (none: '') and whether the server may write to it (no). The
+/// defaults are what a new RDP server gets (the owner's choices, 2026-11-19).
+/// No CHECK constraints: `save_server` validates (`rdp::RdpSettings`).
+const SCHEMA_9_TO_10: &str = "ALTER TABLE servers ADD COLUMN rdp_files INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE servers ADD COLUMN rdp_sound INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE servers ADD COLUMN rdp_drive TEXT NOT NULL DEFAULT '';
+     ALTER TABLE servers ADD COLUMN rdp_drive_writable INTEGER NOT NULL DEFAULT 0;";
+
+/// Schema 10 to 11: an RDP server's number of monitors (1: the tab alone;
+/// up to 4, the others in windows of their own). No CHECK constraint:
+/// `save_server` validates (`rdp::RdpSettings`).
+const SCHEMA_10_TO_11: &str = "ALTER TABLE servers ADD COLUMN rdp_monitors INTEGER NOT NULL DEFAULT 1;";
 
 /// The in-memory database that holds a decrypted vault. EVERY vault connection
 /// must come from here.
@@ -739,9 +784,11 @@ fn open_vault_memory_db() -> Result<Connection, String> {
 /// exchange, MACs and `ssh-rsa` signatures (`ssh_connect::AlgorithmPolicy`).
 /// `servers.terminal_only` (schema 6) makes a connection to that server a plain
 /// terminal, with no SFTP, live info or Docker (`ssh_connect::ChannelGate`).
-/// `servers.connection_type` (schema 7) is `ssh` or `serial`; a serial server
-/// keeps its port and line settings in the `serial_*` columns (`serial.rs`),
-/// in the same order and with the same defaults as `SCHEMA_6_TO_7` adds them.
+/// `servers.connection_type` (schema 7) is `ssh`, `serial` or (schema 8)
+/// `rdp`; a serial server keeps its port and line settings in the `serial_*`
+/// columns (`serial.rs`), an RDP server its desktop size and NLA setting in
+/// the `rdp_*` ones (`rdp.rs`), in the same order and with the same defaults
+/// as `SCHEMA_6_TO_7` to `SCHEMA_10_TO_11` add them.
 ///
 /// References and what deleting the referenced row does (schema 4 and 5):
 /// - `folders.parent_id`, `servers.folder_id`: CASCADE — a folder takes its
@@ -765,7 +812,7 @@ fn create_vault_schema(conn: &Connection) -> Result<(), String> {
         "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, color TEXT, pinned_at INTEGER);
          CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT);
          CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL);
-         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none');
+         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none', rdp_width INTEGER NOT NULL DEFAULT 0, rdp_height INTEGER NOT NULL DEFAULT 0, rdp_nla INTEGER NOT NULL DEFAULT 1, rdp_clipboard INTEGER NOT NULL DEFAULT 1, rdp_performance TEXT NOT NULL DEFAULT 'balanced', rdp_hidpi INTEGER NOT NULL DEFAULT 1, rdp_files INTEGER NOT NULL DEFAULT 1, rdp_sound INTEGER NOT NULL DEFAULT 1, rdp_drive TEXT NOT NULL DEFAULT '', rdp_drive_writable INTEGER NOT NULL DEFAULT 0, rdp_monitors INTEGER NOT NULL DEFAULT 1);
          CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT);
          CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT);
          CREATE TABLE snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_text TEXT NOT NULL UNIQUE, expansion_text TEXT NOT NULL);
@@ -814,6 +861,10 @@ fn migrate_vault(conn: &Connection) -> Result<(), String> {
     for from in stored..SCHEMA_VERSION {
         let step = match from {
             6 => SCHEMA_6_TO_7,
+            7 => SCHEMA_7_TO_8,
+            8 => SCHEMA_8_TO_9,
+            9 => SCHEMA_9_TO_10,
+            10 => SCHEMA_10_TO_11,
             _ => return Err(format!("[DATABASE] MIGRATION_FAILED: no upgrade from schema v{from}.")),
         };
         tx.execute_batch(step).map_err(|e| failed(from, e))?;
@@ -1055,12 +1106,96 @@ mod vault_schema_tests {
         assert!(err.contains("SCHEMA_AHEAD_OF_BINARY"), "{err}");
     }
 
+    /// A vault with schema 10 (RDP phase 3, never released): a new vault
+    /// without the column schema 11 added, with an RDP server in it.
+    fn schema10_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+             INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable) VALUES ('desktop', 'win', 3389, 'custom_pass', 'u', 'p', 'rdp', 0, 1, '/srv/share', 1);
+             UPDATE schema_meta SET value='10' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A vault with schema 9 (RDP phase 2, never released): a new vault
+    /// without the columns schemas 10 and 11 added, with an RDP server in it.
+    fn schema9_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+             ALTER TABLE servers DROP COLUMN rdp_drive_writable;
+             ALTER TABLE servers DROP COLUMN rdp_drive;
+             ALTER TABLE servers DROP COLUMN rdp_sound;
+             ALTER TABLE servers DROP COLUMN rdp_files;
+             INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi) VALUES ('desktop', 'win', 3389, 'custom_pass', 'u', 'p', 'rdp', 0, 0, 1, 0, 'speed', 0);
+             UPDATE schema_meta SET value='9' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A vault with schema 8 (RDP servers, never released): a new vault
+    /// without the columns schemas 9 and 10 added, with an RDP server in it.
+    fn schema8_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+             ALTER TABLE servers DROP COLUMN rdp_drive_writable;
+             ALTER TABLE servers DROP COLUMN rdp_drive;
+             ALTER TABLE servers DROP COLUMN rdp_sound;
+             ALTER TABLE servers DROP COLUMN rdp_files;
+             ALTER TABLE servers DROP COLUMN rdp_hidpi;
+             ALTER TABLE servers DROP COLUMN rdp_performance;
+             ALTER TABLE servers DROP COLUMN rdp_clipboard;
+             INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_width, rdp_height, rdp_nla) VALUES ('desktop', 'win', 3389, 'custom_pass', 'u', 'p', 'rdp', 1600, 900, 0);
+             UPDATE schema_meta SET value='8' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A vault as 1.0.2 wrote it (schema 7): a new vault without the columns
+    /// schemas 8 and 9 added, with a server, a login and a serial server in it.
+    fn schema7_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+             ALTER TABLE servers DROP COLUMN rdp_drive_writable;
+             ALTER TABLE servers DROP COLUMN rdp_drive;
+             ALTER TABLE servers DROP COLUMN rdp_sound;
+             ALTER TABLE servers DROP COLUMN rdp_files;
+             ALTER TABLE servers DROP COLUMN rdp_hidpi;
+             ALTER TABLE servers DROP COLUMN rdp_performance;
+             ALTER TABLE servers DROP COLUMN rdp_clipboard;
+             ALTER TABLE servers DROP COLUMN rdp_nla;
+             ALTER TABLE servers DROP COLUMN rdp_height;
+             ALTER TABLE servers DROP COLUMN rdp_width;
+             INSERT INTO servers (name, host, port, auth_type, connection_type, serial_port, serial_baud) VALUES ('console', '', 0, 'custom_pass', 'serial', 'COM3', 115200);
+             UPDATE schema_meta SET value='7' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
     /// A vault as 1.0.0 and 1.0.1 wrote it (schema 6): a new vault without
-    /// the columns schema 7 added, with a server and a login in it.
+    /// the columns schemas 7 to 9 added, with a server and a login in it.
     fn schema6_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN serial_flow;
+            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+             ALTER TABLE servers DROP COLUMN rdp_drive_writable;
+             ALTER TABLE servers DROP COLUMN rdp_drive;
+             ALTER TABLE servers DROP COLUMN rdp_sound;
+             ALTER TABLE servers DROP COLUMN rdp_files;
+             ALTER TABLE servers DROP COLUMN rdp_hidpi;
+             ALTER TABLE servers DROP COLUMN rdp_performance;
+             ALTER TABLE servers DROP COLUMN rdp_clipboard;
+             ALTER TABLE servers DROP COLUMN rdp_nla;
+             ALTER TABLE servers DROP COLUMN rdp_height;
+             ALTER TABLE servers DROP COLUMN rdp_width;
+             ALTER TABLE servers DROP COLUMN serial_flow;
              ALTER TABLE servers DROP COLUMN serial_stop_bits;
              ALTER TABLE servers DROP COLUMN serial_parity;
              ALTER TABLE servers DROP COLUMN serial_data_bits;
@@ -1120,18 +1255,95 @@ mod vault_schema_tests {
             )
             .unwrap();
         assert_eq!(row, ("ssh".into(), String::new(), 9600, 8, "none".into(), 1, "none".into()));
+        // And with schema 8's defaults: an SSH server holds what a new one does.
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE name='bastion' AND rdp_width=0 AND rdp_height=0 AND rdp_nla=1"), 1);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
+    /// A vault from 1.0.2 (schema 7) is upgraded to schema 8: every server
+    /// stays what it was, a serial one with its settings, and gets schema 8's
+    /// defaults.
+    #[test]
+    fn a_schema7_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x64u8; 32];
+        let mut old = schema7_vault_conn();
+        assert_eq!(stored_version(&old), 7);
+        let loaded = load_vault(&seal(&mut old, &key, &[8u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE name='bastion' AND password='bastion-pw' AND connection_type='ssh'"), 1);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE name='console' AND connection_type='serial' AND serial_port='COM3' AND serial_baud=115200"), 1);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE rdp_width=0 AND rdp_height=0 AND rdp_nla=1"), count(&loaded, "SELECT COUNT(*) FROM servers"));
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM credentials WHERE password='cred-secret-pw'"), 1);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
+    /// A schema 8 vault (RDP servers, before their phase 2 settings) is
+    /// upgraded to 9: an RDP server keeps its settings and gets the new
+    /// defaults (clipboard on, balanced, the screen's scale).
+    #[test]
+    fn a_schema8_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x65u8; 32];
+        let mut old = schema8_vault_conn();
+        assert_eq!(stored_version(&old), 8);
+        let loaded = load_vault(&seal(&mut old, &key, &[10u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        let id: i64 = loaded.query_row("SELECT id FROM servers WHERE name='desktop'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            rdp::settings_of_server(&loaded, id).unwrap(),
+            rdp::RdpSettings { width: 1600, height: 900, nla: false, ..rdp::RdpSettings::default() }
+        );
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE name='bastion' AND password='bastion-pw'"), 1);
         assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
     }
 
     /// The step must leave a vault exactly as `create_vault_schema` makes a
     /// new one: same tables, columns in the same order with the same types,
     /// NOT NULL, defaults and keys, same references and indexes.
+    /// A schema 9 vault is upgraded to 10: an RDP server keeps its phase 2
+    /// settings and gets the new defaults (files in the clipboard and sound
+    /// on, no shared folder, which would be read-only).
+    #[test]
+    fn a_schema9_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x66u8; 32];
+        let mut old = schema9_vault_conn();
+        assert_eq!(stored_version(&old), 9);
+        let loaded = load_vault(&seal(&mut old, &key, &[11u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        let id: i64 = loaded.query_row("SELECT id FROM servers WHERE name='desktop'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            rdp::settings_of_server(&loaded, id).unwrap(),
+            rdp::RdpSettings { clipboard: false, performance: rdp::Performance::Speed, hidpi: false, ..rdp::RdpSettings::default() }
+        );
+        let d = rdp::RdpSettings::default();
+        assert!(d.files && d.sound && d.drive.is_empty() && !d.drive_writable);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
+    /// A schema 10 vault is upgraded to 11: an RDP server keeps its phase 3
+    /// settings and gets one monitor (the tab).
+    #[test]
+    fn a_schema10_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x67u8; 32];
+        let mut old = schema10_vault_conn();
+        assert_eq!(stored_version(&old), 10);
+        let loaded = load_vault(&seal(&mut old, &key, &[12u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        let id: i64 = loaded.query_row("SELECT id FROM servers WHERE name='desktop'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            rdp::settings_of_server(&loaded, id).unwrap(),
+            rdp::RdpSettings { files: false, drive: "/srv/share".into(), drive_writable: true, ..rdp::RdpSettings::default() }
+        );
+        assert_eq!(rdp::RdpSettings::default().monitors, 1);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
     #[test]
     fn an_upgraded_vault_has_exactly_the_shape_of_a_new_one() {
-        let upgraded = schema6_vault_conn();
-        migrate_vault(&upgraded).unwrap();
-        assert_eq!(shape(&upgraded), shape(&fresh_vault_conn()));
-        assert_eq!(stored_version(&upgraded), SCHEMA_VERSION);
+        for upgraded in [schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn(), schema9_vault_conn(), schema10_vault_conn()] {
+            migrate_vault(&upgraded).unwrap();
+            assert_eq!(shape(&upgraded), shape(&fresh_vault_conn()));
+            assert_eq!(stored_version(&upgraded), SCHEMA_VERSION);
+        }
     }
 
     #[test]
@@ -1295,7 +1507,7 @@ mod vault_schema_tests {
 
     /// CLAUDE.md: after a schema change every SQL literal must still prepare.
     /// Every statement in the crate's source (tests included) is prepared
-    /// against a new vault and against a schema 6 vault after the upgrade.
+    /// against a new vault and against schema 6, 7 and 8 vaults after the upgrade.
     /// Templates (`format!` with `{...}`) are left out; the few statements
     /// meant for something else (a foreign database, the schema 6 shape
     /// itself) are named below.
@@ -1321,10 +1533,12 @@ mod vault_schema_tests {
             }
         }
         assert!(statements.len() > 100, "the reader found only {} statements", statements.len());
-        let upgraded = schema6_vault_conn();
-        migrate_vault(&upgraded).unwrap();
+        let (from6, from7, from8) = (schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn());
+        migrate_vault(&from6).unwrap();
+        migrate_vault(&from7).unwrap();
+        migrate_vault(&from8).unwrap();
         let mut failures = Vec::new();
-        for conn in [fresh_vault_conn(), upgraded] {
+        for conn in [fresh_vault_conn(), from6, from7, from8] {
             for (file, sql) in &statements {
                 for part in sql.split(';').map(str::trim).filter(|p| !p.is_empty()) {
                     if let Err(e) = conn.prepare(part) {
@@ -2259,6 +2473,40 @@ mod teardown_tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// A lock ends every RDP session (each told to say goodbye to its
+    /// server) and refuses a certificate prompt still waiting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn locking_ends_rdp_sessions_and_their_prompts() {
+        let dir = scratch_dir();
+        let db = DbState::default();
+        open_profile_into_state(&db, dir.join("p.solanum"), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        let ssh = SshState::new();
+        let monitors: MonitorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let mirrors: MirrorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+        let settings: SharedSettings = Arc::new(tokio::sync::Mutex::new(monitor::MonitorSettings::default()));
+
+        let (told_tx, told_rx) = tokio::sync::oneshot::channel();
+        ssh.rdp_sessions
+            .start("session-5", rdp::SessionInfo::default(), move |_, inbox| async move {
+                let rdp::SessionInbox { mut control, input: _input } = inbox;
+                while let Some(c) = control.recv().await {
+                    if matches!(c, rdp::Control::Stop) {
+                        let _ = told_tx.send(());
+                        return;
+                    }
+                }
+            })
+            .await;
+        let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
+        ssh.fp_txs.lock().await.insert("rdp-nonce".into(), prompt_tx);
+
+        let _ = teardown_profile(&db, &ssh, &monitors, &mirrors, &settings, live_edit::StopReason::ProfileClosed).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), told_rx).await.expect("the session was told").unwrap();
+        assert!(!ssh.rdp_sessions.is_running("session-5"));
+        assert_eq!(prompt_rx.await, Ok(false), "the waiting certificate prompt is refused");
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn locking_stops_everything_the_profile_has_running() {
         let dir = scratch_dir();
@@ -2582,6 +2830,14 @@ mod fixture_vault_tests {
     const FIXTURE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema6.solanum");
     /// Schema 7: serial servers (1.0.2).
     const FIXTURE_V7_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema7.solanum");
+    /// Schema 8: RDP servers.
+    const FIXTURE_V8_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema8.solanum");
+    /// Schema 9: RDP's clipboard, performance and scale settings, and a jump host.
+    const FIXTURE_V9_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema9.solanum");
+    /// Schema 10: RDP's files in the clipboard, sound and shared folder.
+    const FIXTURE_V10_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema10.solanum");
+    /// Schema 11: RDP's number of monitors.
+    const FIXTURE_V11_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema11.solanum");
     const FIXTURE_PASSWORD: &str = "solanum-fixture-password";
 
     /// Opens a committed fixture through the real unlock path, on a copy (it
@@ -2630,6 +2886,34 @@ mod fixture_vault_tests {
         conn.execute_batch(
             "INSERT INTO servers(id,name,host,port,auth_type,position,connection_type,serial_port,serial_baud,serial_data_bits,serial_parity,serial_stop_bits,serial_flow,run_on_connect) \
              VALUES (4,'fixture-console','',0,'vault',1,'serial','COM3',115200,7,'even',2,'rtscts','show version');",
+        )
+        .unwrap();
+        // Schema 8: RDP servers, one with its own login and a fixed size
+        // without NLA, one with a saved login, and a trusted certificate.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_width,rdp_height,rdp_nla)              VALUES (5,'fixture-desktop','192.0.2.50',3390,'custom_pass','FIXTURE\\alice','fixture-password-3',2,'rdp',1600,900,0);
+             INSERT INTO servers(id,name,host,port,auth_type,credential_id,folder_id,position,connection_type)              VALUES (6,'fixture-terminal-server','192.0.2.60',3389,'vault',2,1,1,'rdp');
+             INSERT INTO known_hosts(host,port,fingerprint,key_type) VALUES ('192.0.2.60',3389,'AAAArdpfixturefingerprint','rdp-tls');",
+        )
+        .unwrap();
+        // Schema 9: an RDP server reached through the SSH bastion, without
+        // clipboard, for speed, at CSS pixels.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,jump_host_id,rdp_clipboard,rdp_performance,rdp_hidpi) \
+             VALUES (7,'fixture-inside','10.0.0.70',3389,'custom_pass','bob','fixture-password-4',3,'rdp',1,0,'speed',0);",
+        )
+        .unwrap();
+        // Schema 10: an RDP server without files in the clipboard or sound,
+        // sharing a folder it may write to.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_files,rdp_sound,rdp_drive,rdp_drive_writable) \
+             VALUES (8,'fixture-workstation','192.0.2.80',3389,'custom_pass','carol','fixture-password-5',4,'rdp',0,0,'/srv/fixture-share',1);",
+        )
+        .unwrap();
+        // Schema 11: an RDP server with three monitors.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_monitors) \
+             VALUES (9,'fixture-wall','192.0.2.90',3389,'custom_pass','dave','fixture-password-6',5,'rdp',3);",
         )
         .unwrap();
     }
@@ -2700,6 +2984,73 @@ mod fixture_vault_tests {
         assert_eq!(console.port, "COM3");
         let run: String = conn.query_row("SELECT run_on_connect FROM servers WHERE id=4", [], |r| r.get(0)).unwrap();
         assert_eq!(run, "show version");
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE rdp_width = 0 AND rdp_height = 0 AND rdp_nla = 1"), 4, "upgraded: schema 8's defaults");
+    }
+
+    /// The schema 8 file: RDP servers keep their settings and logins, and
+    /// their certificate stays trusted.
+    #[test]
+    fn the_schema8_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V8_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 6);
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE connection_type = 'rdp'"), 2);
+        assert_eq!(one("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(rdp::settings_of_server(&conn, 5).unwrap(), rdp::RdpSettings { width: 1600, height: 900, nla: false, ..rdp::RdpSettings::default() });
+        assert_eq!(rdp::settings_of_server(&conn, 6).unwrap(), rdp::RdpSettings::default());
+        let own = rdp::login_of_server(&conn, 5).unwrap();
+        assert_eq!((own.host.as_str(), own.port, own.username.as_str(), own.domain.as_deref(), own.password.as_deref()), ("192.0.2.50", 3390, "alice", Some("FIXTURE"), Some("fixture-password-3")));
+        let saved = rdp::login_of_server(&conn, 6).unwrap();
+        assert_eq!((saved.username.as_str(), saved.password.as_deref()), ("root", Some("fixture-password-1")));
+        assert_eq!(one("SELECT COUNT(*) FROM known_hosts WHERE key_type = 'rdp-tls' AND port = 3389"), 1);
+        assert_eq!(serial::settings_of_server(&conn, 4).unwrap().port, "COM3");
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE rdp_clipboard = 1 AND rdp_performance = 'balanced' AND rdp_hidpi = 1"), 6, "upgraded: schema 9's defaults");
+    }
+
+    /// The schema 9 file: an RDP server keeps its phase 2 settings and its
+    /// SSH jump host.
+    #[test]
+    fn the_schema9_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V9_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 7);
+        assert_eq!(one("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(
+            rdp::settings_of_server(&conn, 7).unwrap(),
+            rdp::RdpSettings { clipboard: false, performance: rdp::Performance::Speed, hidpi: false, ..rdp::RdpSettings::default() }
+        );
+        assert_eq!(one("SELECT jump_host_id FROM servers WHERE id = 7"), 1);
+        assert_eq!(rdp::settings_of_server(&conn, 5).unwrap().performance, rdp::Performance::Balanced);
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE rdp_files = 1 AND rdp_sound = 1 AND rdp_drive = '' AND rdp_drive_writable = 0"), 7, "upgraded: schema 10's defaults");
+    }
+
+    /// The schema 10 file: an RDP server keeps its files, sound and shared
+    /// folder settings.
+    #[test]
+    fn the_schema10_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V10_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 8);
+        assert_eq!(one("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(
+            rdp::settings_of_server(&conn, 8).unwrap(),
+            rdp::RdpSettings { files: false, sound: false, drive: "/srv/fixture-share".into(), drive_writable: true, ..rdp::RdpSettings::default() }
+        );
+        assert_eq!(rdp::settings_of_server(&conn, 6).unwrap(), rdp::RdpSettings::default());
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE rdp_monitors = 1"), 8, "upgraded: schema 11's default");
+    }
+
+    /// The schema 11 file: an RDP server keeps its monitors.
+    #[test]
+    fn the_schema11_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V11_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 9);
+        assert_eq!(rdp::settings_of_server(&conn, 9).unwrap(), rdp::RdpSettings { monitors: 3, ..rdp::RdpSettings::default() });
     }
 }
 
@@ -2765,6 +3116,7 @@ async fn select_profile(
 /// and the exit hook runs the same teardown.
 #[tauri::command]
 async fn close_profile(
+    app: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     ssh: tauri::State<'_, SshState>,
     monitor_map: tauri::State<'_, MonitorMap>,
@@ -2772,6 +3124,8 @@ async fn close_profile(
     settings: tauri::State<'_, SharedSettings>,
 ) -> Result<(), String> {
     teardown_profile(&state, &ssh, &monitor_map, &mirrors, &settings, live_edit::StopReason::ProfileClosed).await;
+    // RDP monitor windows cannot close themselves (D-006).
+    rdp::close_monitor_windows(&app, None);
     Ok(())
 }
 
@@ -2843,6 +3197,9 @@ async fn teardown_profile(
     for flag in ssh.transfer_cancels.lock().await.drain().map(|(_, f)| f) {
         flag.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+
+    // RDP sessions say goodbye to their servers (bounded, then aborted).
+    ssh.rdp_sessions.stop_all().await;
 
     // Terminals: each task sees its input end, closes its channel, and a
     // local shell's task kills the shell.
@@ -3708,12 +4065,15 @@ struct ServerSave {
     legacy_algorithms: bool,
     #[serde(default)]
     terminal_only: bool,
-    /// `ssh` (the default) or `serial` (schema 7).
+    /// `ssh` (the default), `serial` (schema 7) or `rdp` (schema 8).
     #[serde(default = "default_connection_type")]
     connection_type: String,
-    /// A serial server's port and line settings; ignored for SSH.
+    /// A serial server's port and line settings; ignored for the others.
     #[serde(default)]
     serial: Option<serial::SerialSettings>,
+    /// An RDP server's desktop size and NLA setting; ignored for the others.
+    #[serde(default)]
+    rdp: Option<rdp::RdpSettings>,
 }
 
 fn default_connection_type() -> String {
@@ -3769,6 +4129,7 @@ struct ServerRowValues<'a> {
     terminal_only: bool,
     connection_type: &'static str,
     serial: serial::SerialSettings,
+    rdp: rdp::RdpSettings,
 }
 
 /// The settings a server row holds while it is not a serial one (PuTTY's
@@ -3784,10 +4145,32 @@ fn unused_serial_settings() -> serial::SerialSettings {
     }
 }
 
+/// A server that is about to stop being an SSH one (`what`: "a serial port",
+/// "an RDP server") may not be anyone's jump host, nor monitored.
+fn refuse_leaving_ssh(conn: &Connection, id: Option<i32>, what: &str) -> Result<(), String> {
+    let Some(id) = id else { return Ok(()) };
+    let users: i64 = conn
+        .query_row("SELECT COUNT(*) FROM servers WHERE jump_host_id = ?1", [id], |r| r.get(0))
+        .map_err(server_write_error)?;
+    if users > 0 {
+        return Err(format!("Other servers use this one as their jump host, so it cannot become {what}."));
+    }
+    let monitored: i64 = conn
+        .query_row("SELECT COUNT(*) FROM monitor_configs WHERE node_id = ?1", [id], |r| r.get(0))
+        .map_err(server_write_error)?;
+    if monitored > 0 {
+        return Err(format!("This server has a resource monitor: remove it before making it {what}."));
+    }
+    Ok(())
+}
+
 /// Checks a node and works out what its row holds. A serial server (schema
 /// 7) keeps its name, folder, colour, notes, commands run on connect and
 /// autostart; everything that belongs to SSH is cleared, and it may not be
-/// anyone's jump host. `listed`: the serial ports this system reports.
+/// anyone's jump host. An RDP server (schema 8) keeps those, its address,
+/// port and login (a saved login, or its own user name and password), and its
+/// `rdp_*` settings; the rest of SSH is cleared, and it may not be a jump
+/// host either. `listed`: the serial ports this system reports.
 fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]) -> Result<ServerRowValues<'a>, String> {
     if s.id.is_some() && s.jump_host_id == s.id {
         return Err("A server cannot be its own jump host.".into()); // N-002
@@ -3798,20 +4181,7 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
             if let Some(problem) = settings.save_problem(listed) {
                 return Err(problem);
             }
-            if let Some(id) = s.id {
-                let users: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM servers WHERE jump_host_id = ?1", [id], |r| r.get(0))
-                    .map_err(server_write_error)?;
-                if users > 0 {
-                    return Err("Other servers use this one as their jump host, so it cannot become a serial port.".into());
-                }
-                let monitored: i64 = conn
-                    .query_row("SELECT COUNT(*) FROM monitor_configs WHERE node_id = ?1", [id], |r| r.get(0))
-                    .map_err(server_write_error)?;
-                if monitored > 0 {
-                    return Err("This server has a resource monitor: remove it before making it a serial port.".into());
-                }
-            }
+            refuse_leaving_ssh(conn, s.id, "a serial port")?;
             Ok(ServerRowValues {
                 host: "",
                 port: 0,
@@ -3830,6 +4200,71 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
                 terminal_only: false,
                 connection_type: "serial",
                 serial: settings,
+                rdp: rdp::RdpSettings::default(),
+            })
+        }
+        "rdp" => {
+            let settings = s.rdp.clone().ok_or("An RDP server needs its display settings.")?;
+            if let Some(problem) = settings.problem() {
+                return Err(problem);
+            }
+            if s.host.trim().is_empty() {
+                return Err("Host is required.".into());
+            }
+            checked_port(s.port, "Port")?;
+            let auth_type = match s.auth_type.as_str() {
+                "vault" => {
+                    let id = s.credential_id.ok_or("Pick the saved login this RDP server uses.")?;
+                    let kind: Option<String> = conn
+                        .query_row("SELECT auth_type FROM credentials WHERE id = ?1", [id], |r| r.get(0))
+                        .map_err(|e| match e {
+                            rusqlite::Error::QueryReturnedNoRows => "The saved login this server uses no longer exists; pick it again.".to_string(),
+                            other => server_write_error(other),
+                        })?;
+                    if kind.as_deref() == Some("key") {
+                        return Err("RDP needs a user name and a password: pick a saved login with a password, not an SSH key.".into());
+                    }
+                    "vault"
+                }
+                "custom_pass" => {
+                    if s.username.as_deref().unwrap_or("").trim().is_empty() {
+                        return Err("Username is required.".into());
+                    }
+                    "custom_pass"
+                }
+                _ => return Err("RDP needs a user name and a password, not an SSH key.".into()),
+            };
+            refuse_leaving_ssh(conn, s.id, "an RDP server")?;
+            // Reached through an SSH jump host, as SSH servers can be.
+            if let Some(jump) = s.jump_host_id {
+                if serial::is_serial_server(conn, jump as i64) {
+                    return Err("A serial port cannot be a jump host.".into());
+                }
+                if rdp::is_rdp_server(conn, jump as i64) {
+                    return Err("An RDP server cannot be a jump host.".into());
+                }
+            }
+            let (username, password, _, credential_id) =
+                normalize_server_identity(auth_type, s.username.clone(), s.password.clone(), None, s.credential_id);
+            Ok(ServerRowValues {
+                host: s.host.trim(),
+                port: s.port,
+                proxy_type: "none",
+                proxy_host: "",
+                proxy_port: 1080,
+                tunnels_json: "[]".into(),
+                mirrors_json: "[]".into(),
+                auth_type,
+                username,
+                password,
+                key_id: None,
+                credential_id,
+                jump_host_id: s.jump_host_id,
+                legacy_algorithms: false,
+                terminal_only: false,
+                connection_type: "rdp",
+                serial: unused_serial_settings(),
+                rdp: settings,
             })
         }
         "ssh" => {
@@ -3839,6 +4274,9 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
             if let Some(jump) = s.jump_host_id {
                 if serial::is_serial_server(conn, jump as i64) {
                     return Err("A serial port cannot be a jump host.".into());
+                }
+                if rdp::is_rdp_server(conn, jump as i64) {
+                    return Err("An RDP server cannot be a jump host.".into());
                 }
             }
             let tunnels_json = serde_json::to_string(&s.tunnels).map_err(|e| format!("[DATABASE] SERIALIZE_FAILED: {}", e))?;
@@ -3867,6 +4305,7 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
                 terminal_only: s.terminal_only,
                 connection_type: "ssh",
                 serial: unused_serial_settings(),
+                rdp: rdp::RdpSettings::default(),
             })
         }
         other => Err(format!("Unknown connection type \"{}\".", open_guard::visible_text(other))),
@@ -3882,13 +4321,14 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
     let (tunnels_json, mirrors_json, proxy_port) = (&v.tunnels_json, &v.mirrors_json, v.proxy_port);
     let autostart_i: i32 = if s.autostart { 1 } else { 0 };
     let sp = &v.serial;
+    let rp = &v.rdp;
 
     let tx = conn.unchecked_transaction().map_err(server_write_error)?;
     let saved = match s.id {
         None => {
             tx.execute(
-                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str()],
+                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors],
             ).map_err(server_write_error)?;
             let new_id = tx.last_insert_rowid();
             // Append to the bottom of its folder's manual order: one past the
@@ -3914,10 +4354,10 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
             // matters only for custom_pass: normalize_server_identity clears
             // the password for the other modes.
             // A serial server keeps no password (`v.connection_type`).
-            let password_sql = if s.preserve_password && v.connection_type == "ssh" && s.auth_type == "custom_pass" { "COALESCE(?5, password)" } else { "?5" };
+            let password_sql = if s.preserve_password && v.connection_type != "serial" && v.auth_type == "custom_pass" { "COALESCE(?5, password)" } else { "?5" };
             tx.execute(
-                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28 WHERE id=?29"),
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), id],
+                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28, rdp_width=?29, rdp_height=?30, rdp_nla=?31, rdp_clipboard=?32, rdp_performance=?33, rdp_hidpi=?34, rdp_files=?35, rdp_sound=?36, rdp_drive=?37, rdp_drive_writable=?38, rdp_monitors=?39 WHERE id=?40"),
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, id],
             ).map_err(server_write_error)?;
             // Folder changed → re-append to the bottom of the destination
             // folder's manual order, or the row keeps its stale rank from the
@@ -4022,6 +4462,7 @@ mod server_save_tests {
             terminal_only: false,
             connection_type: "ssh".into(),
             serial: None,
+            rdp: None,
         }
     }
 
@@ -4220,6 +4661,125 @@ mod server_save_tests {
             flow: serial::Flow::None,
         });
         n
+    }
+
+    fn rdp_node(name: &str) -> ServerSave {
+        let mut n = node(name);
+        n.connection_type = "rdp".into();
+        n.host = " win.example ".into();
+        n.port = 3390;
+        n.username = Some("CORP\\alice".into());
+        n.rdp = Some(rdp::RdpSettings { width: 1600, height: 900, nla: false, ..rdp::RdpSettings::default() });
+        n
+    }
+
+    /// An RDP server keeps its address, port, login (its own user name and
+    /// password here), display settings and what belongs to any server;
+    /// everything else of SSH is cleared, whatever the form sent.
+    #[test]
+    fn an_rdp_server_keeps_its_login_and_settings_and_nothing_else_of_ssh() {
+        let conn = vault();
+        let (bastion, _) = write_server_row(&conn, &node("bastion"), &[]).unwrap();
+        let mut n = rdp_node("desktop");
+        n.tunnels = vec![json!({"type": "L", "local": "5432", "remote": "127.0.0.1:5432"})];
+        n.mirrors = vec![json!({"local": "/tmp/x", "remote": "/srv/x"})];
+        n.proxy_type = "socks5".into();
+        n.proxy_host = "proxy".into();
+        n.jump_host_id = Some(bastion as i32);
+        n.legacy_algorithms = true;
+        n.terminal_only = true;
+        n.key_id = Some(42);
+        n.run_on_connect = "dir".into();
+        n.notes = "the Windows box".into();
+        n.autostart = true;
+        let (id, _) = write_server_row(&conn, &n, &[]).unwrap();
+        assert!(rdp::is_rdp_server(&conn, id));
+        assert_eq!(rdp::settings_of_server(&conn, id).unwrap(), rdp::RdpSettings { width: 1600, height: 900, nla: false, ..rdp::RdpSettings::default() });
+        let login = rdp::login_of_server(&conn, id).unwrap();
+        assert_eq!((login.host.as_str(), login.port, login.username.as_str(), login.domain.as_deref(), login.password.as_deref()), ("win.example", 3390, "alice", Some("CORP"), Some("pw-1")));
+        let rest: (String, String, String, Option<i64>, i64, i64, Option<i64>, String, i64) = conn
+            .query_row(
+                "SELECT proxy_type, tunnels, mirrors, jump_host_id, legacy_algorithms, terminal_only, key_id, notes, autostart FROM servers WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            )
+            .unwrap();
+        assert_eq!(rest, ("none".into(), "[]".into(), "[]".into(), Some(bastion), 0, 0, None, "the Windows box".into(), 1), "an SSH jump host is kept");
+
+        // An edit keeps the password when the form asks to, as for SSH.
+        let mut edit = rdp_node("desktop");
+        edit.id = Some(id as i32);
+        edit.password = None;
+        edit.preserve_password = true;
+        write_server_row(&conn, &edit, &[]).unwrap();
+        assert_eq!(rdp::login_of_server(&conn, id).unwrap().password.as_deref(), Some("pw-1"));
+
+        // Every RDP column is copied by Clone.
+        let copy = clone_server_row(&conn, id as i32).unwrap();
+        assert_eq!(rdp::settings_of_server(&conn, copy).unwrap(), rdp::RdpSettings { width: 1600, height: 900, nla: false, ..rdp::RdpSettings::default() });
+        assert_eq!(rdp::login_of_server(&conn, copy).unwrap().password.as_deref(), Some("pw-1"));
+    }
+
+    /// RDP takes a user name and a password: a saved login with a password,
+    /// or the server's own; never an SSH key. Its settings and port are
+    /// checked.
+    #[test]
+    fn rdp_logins_and_settings_are_checked_when_saved() {
+        let conn = vault();
+        conn.execute("INSERT INTO ssh_keys (id, name, private_key) VALUES (3, 'k', 'x')", []).unwrap();
+        conn.execute("INSERT INTO credentials (id, name, auth_type, username, key_id) VALUES (8, 'key', 'key', 'ops', 3)", []).unwrap();
+        conn.execute("INSERT INTO credentials (id, name, auth_type, username, password) VALUES (9, 'admin', 'password', 'administrator', 's')", []).unwrap();
+        let with = |f: &dyn Fn(&mut ServerSave)| {
+            let mut n = rdp_node("x");
+            f(&mut n);
+            write_server_row(&conn, &n, &[])
+        };
+        assert!(with(&|n| { n.auth_type = "vault".into(); n.credential_id = Some(8); }).unwrap_err().contains("not an SSH key"));
+        assert!(with(&|n| { n.auth_type = "vault".into(); n.credential_id = None; }).unwrap_err().contains("saved login"));
+        assert!(with(&|n| { n.auth_type = "vault".into(); n.credential_id = Some(77); }).unwrap_err().contains("no longer exists"));
+        assert!(with(&|n| { n.auth_type = "custom_key".into(); n.key_id = Some(3); }).unwrap_err().contains("not an SSH key"));
+        assert!(with(&|n| n.username = Some("  ".into())).unwrap_err().contains("Username"));
+        assert!(with(&|n| n.host = " ".into()).unwrap_err().contains("Host"));
+        assert!(with(&|n| n.port = 0).is_err());
+        assert!(with(&|n| n.rdp = Some(rdp::RdpSettings { width: 1600, height: 0, nla: true, ..rdp::RdpSettings::default() })).unwrap_err().contains("both"));
+        assert!(with(&|n| n.rdp = None).unwrap_err().contains("display settings"));
+        let (id, _) = with(&|n| { n.auth_type = "vault".into(); n.credential_id = Some(9); n.username = Some("ignored".into()); }).unwrap();
+        let login = rdp::login_of_server(&conn, id).unwrap();
+        assert_eq!((login.username.as_str(), login.password.as_deref()), ("administrator", Some("s")));
+        let stored: (Option<String>, Option<String>) = conn.query_row("SELECT username, password FROM servers WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(stored, (None, None), "a saved login keeps no copy on the server row");
+    }
+
+    /// Like a serial port, an RDP server is never a jump host, nor monitored;
+    /// it may be reached through an SSH jump host, never through those.
+    #[test]
+    fn an_rdp_server_is_never_a_jump_host_nor_monitored() {
+        let conn = vault();
+        let (desktop, _) = write_server_row(&conn, &rdp_node("desktop"), &[]).unwrap();
+        let (console, _) = write_server_row(&conn, &serial_node("console", "COM3"), &[]).unwrap();
+        for (via, why) in [(desktop, "An RDP server cannot be a jump host."), (console, "A serial port cannot be a jump host.")] {
+            let mut behind = rdp_node("behind");
+            behind.jump_host_id = Some(via as i32);
+            assert_eq!(write_server_row(&conn, &behind, &[]).unwrap_err(), why);
+        }
+        let mut n = node("behind");
+        n.jump_host_id = Some(desktop as i32);
+        assert_eq!(write_server_row(&conn, &n, &[]).unwrap_err(), "An RDP server cannot be a jump host.");
+        assert!(resolve_jump_auth(&conn, desktop as i32).err().unwrap().contains("RDP server"));
+        assert!(resolve_node_auth_for_monitor(&conn, desktop as i32).err().unwrap().contains("RDP server"));
+
+        let (bastion, _) = write_server_row(&conn, &node("bastion"), &[]).unwrap();
+        let mut behind = node("behind");
+        behind.jump_host_id = Some(bastion as i32);
+        write_server_row(&conn, &behind, &[]).unwrap();
+        let mut turned = rdp_node("bastion");
+        turned.id = Some(bastion as i32);
+        assert!(write_server_row(&conn, &turned, &[]).unwrap_err().contains("an RDP server"));
+        let (watched, _) = write_server_row(&conn, &node("watched"), &[]).unwrap();
+        conn.execute("INSERT INTO monitor_configs(node_id) VALUES (?1)", [watched]).unwrap();
+        let mut turned = rdp_node("watched");
+        turned.id = Some(watched as i32);
+        assert!(write_server_row(&conn, &turned, &[]).unwrap_err().contains("monitor"));
     }
 
     /// A serial server keeps its port, line settings and what belongs to any
@@ -4550,8 +5110,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
 /// The row behind `clone_server`.
 fn clone_server_row(conn: &Connection, id: i32) -> Result<i64, String> {
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -4615,7 +5175,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -4631,6 +5191,24 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
                 "parity": row.get::<_, String>(28)?,
                 "stopBits": row.get::<_, i64>(29)?,
                 "flow": row.get::<_, String>(30)?,
+            })
+        } else {
+            serde_json::Value::Null
+        };
+        // As `rdp::RdpSettings`; null for the other kinds.
+        let rdp = if connection_type == "rdp" {
+            json!({
+                "width": row.get::<_, i64>(31)?,
+                "height": row.get::<_, i64>(32)?,
+                "nla": row.get::<_, i64>(33)? != 0,
+                "clipboard": row.get::<_, i64>(34)? != 0,
+                "performance": row.get::<_, String>(35)?,
+                "hidpi": row.get::<_, i64>(36)? != 0,
+                "files": row.get::<_, i64>(37)? != 0,
+                "sound": row.get::<_, i64>(38)? != 0,
+                "drive": row.get::<_, String>(39)?,
+                "driveWritable": row.get::<_, i64>(40)? != 0,
+                "monitors": row.get::<_, i64>(41)?,
             })
         } else {
             serde_json::Value::Null
@@ -4665,6 +5243,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             "terminal_only": row.get::<_, i64>(23)? != 0,
             "connection_type": connection_type,
             "serial": serial,
+            "rdp": rdp,
         }))
     }).map_err(|e| format!("[DATABASE] QUERY_MAPPING_FAILED: {}", e))?;
 
@@ -5477,9 +6056,12 @@ struct JumpIdentity {
 }
 
 fn resolve_jump_auth(conn: &rusqlite::Connection, server_id: i32) -> Result<Option<JumpIdentity>, String> {
-    // `save_server` refuses a serial jump host; a hand-edited vault could still hold one.
+    // `save_server` refuses a serial or RDP jump host; a hand-edited vault could still hold one.
     if serial::is_serial_server(conn, server_id as i64) {
         return Err("This server's jump host is a serial port: choose another jump host.".into());
+    }
+    if rdp::is_rdp_server(conn, server_id as i64) {
+        return Err("This server's jump host is an RDP server: choose another jump host.".into());
     }
     let mut stmt = conn
         .prepare(
@@ -6074,9 +6656,13 @@ async fn initiate_connection(
     {
         let conn_guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
         let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-        // A serial server is opened as a serial terminal, never connected to.
+        // A serial server is opened as a serial terminal, never connected to;
+        // an RDP server has its own session (`rdp_connect`).
         if serial::is_serial_server(conn, server_id as i64) {
             return Err(serial::NOT_SSH.into());
+        }
+        if rdp::is_rdp_server(conn, server_id as i64) {
+            return Err(rdp::NOT_SSH.into());
         }
 
         // Pull both server-side and credential-side identity fields separately
@@ -11128,6 +11714,9 @@ fn resolve_node_auth_for_monitor(
     if serial::is_serial_server(conn, node_id as i64) {
         return Err("A serial port cannot be monitored.".into());
     }
+    if rdp::is_rdp_server(conn, node_id as i64) {
+        return Err("An RDP server cannot be monitored.".into());
+    }
     let mut stmt = conn.prepare("
         SELECT s.host, s.port,
                s.username, c.username,
@@ -11944,8 +12533,35 @@ pub fn run() {
             monitor_list, monitor_add, monitor_remove, monitor_set_metrics, monitor_set_custom_metrics,
             monitor_resume, monitor_pause, monitor_resume_all, monitor_pause_all,
             monitor_get_settings, monitor_set_settings,
-            about::app_info, about::check_for_updates, about::open_external_url
+            about::app_info, about::check_for_updates, about::open_external_url,
+            rdp::rdp_connect, rdp::rdp_ack, rdp::rdp_input, rdp::rdp_resize, rdp::rdp_clipboard, rdp::rdp_save_files, rdp::rdp_open_monitors, rdp::rdp_monitor_attach, rdp::rdp_disconnect
         ]))
+        // An RDP monitor window that went (its close button, or Rust closing
+        // it): its monitor leaves the session's layout. Done here, not by the
+        // page, which has no event or close permission (D-006).
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if let Some((session, monitor)) = rdp::monitor_of_window(window.label()) {
+                    window.state::<SshState>().rdp_sessions.detach(&session, monitor);
+                } else if window.label() == "main" {
+                    // The main window closed: its monitor windows go too, so
+                    // the app quits (it does when its last window closes) and
+                    // the exit hook locks the profile (D-020).
+                    rdp::close_monitor_windows(window.app_handle(), None);
+                }
+            }
+        })
+        // Files fetched from RDP servers that Solanum processes now gone left
+        // behind (a crash, a kill): swept on a thread of its own (D-007).
+        .setup(|app| {
+            #[cfg(not(target_os = "android"))]
+            if let Ok(cache) = app.path().app_cache_dir() {
+                std::thread::spawn(move || rdp::sweep_files_roots(&cache.join("rdp-files")));
+            }
+            #[cfg(target_os = "android")]
+            let _ = app;
+            Ok(())
+        })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
@@ -12072,11 +12688,36 @@ mod tests {
         assert!(registered.len() > 100, "{registered:?}");
         for name in &registered {
             let allowed = acl.resolve_access(name, "main", "main", &local).is_some();
-            assert_eq!(allowed, !NOT_CALLED_YET.contains(name), "{name}");
+            let monitor_only = MONITOR_ONLY.contains(name);
+            assert_eq!(allowed, !NOT_CALLED_YET.contains(name) && !monitor_only, "{name}");
             assert!(acl.resolve_access(name, "main", "main", &remote).is_none(), "{name} from a remote origin");
         }
         assert!(acl.resolve_access("no_such_command", "main", "main", &local).is_none());
+
+        // An RDP monitor window reaches its monitor's commands and nothing
+        // else: no profile, vault, connection or file command. (In this test,
+        // not one of its own: building the app's context again would pull
+        // more of the Wry runtime into the test binary.)
+        let label = rdp::monitor_window_label("session-7", 1);
+        assert!(label.starts_with("rdp-monitor-"));
+        let mut reached: Vec<&str> = registered.iter().copied().filter(|name| acl.resolve_access(name, &label, &label, &local).is_some()).collect();
+        reached.sort();
+        assert_eq!(reached, vec!["rdp_ack", "rdp_input", "rdp_monitor_attach", "rdp_resize"]);
+        for denied in ["close_profile", "get_servers", "rdp_connect", "rdp_clipboard", "read_clipboard_text"] {
+            assert!(acl.resolve_access(denied, &label, &label, &local).is_none(), "{denied}");
+        }
+        // D-006: Tauri's window commands act on any window by label, and
+        // events are app-wide (terminal output, login prompts): a monitor
+        // window gets neither, only full screen.
+        for denied in ["plugin:event|listen", "plugin:event|unlisten", "plugin:window|close", "plugin:window|destroy", "plugin:window|set_size", "plugin:window|minimize"] {
+            assert!(acl.resolve_access(denied, &label, &label, &local).is_none(), "{denied} from a monitor window");
+        }
+        assert!(acl.resolve_access("plugin:window|set_fullscreen", &label, &label, &local).is_some());
+        assert!(acl.resolve_access("plugin:event|listen", "main", "main", &local).is_some(), "the main window still listens");
     }
+
+    /// What only an RDP monitor window calls (capabilities/rdp-monitor.json).
+    const MONITOR_ONLY: &[&str] = &["rdp_monitor_attach"];
 
     #[test]
     fn the_clipboard_is_read_only_while_the_window_has_the_focus() {

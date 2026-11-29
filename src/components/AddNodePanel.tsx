@@ -6,10 +6,13 @@ import PasswordField from "./PasswordField";
 import { exposureWarning, listensBeyondLoopback } from "../util/tunnelBind";
 import { IS_ANDROID } from "../util/platform";
 import SerialPortFields from "./SerialPortFields";
-import { isSerialServer } from "../util/serialSettings";
+import { COMMON_SIZES, MAX_MONITORS, MAX_SIZE, MIN_SIZE, PERFORMANCES, RDP_PORT, isNotSsh } from "../util/rdpSettings";
 
 // Shape returned by the `parse_ssh_config` backend command. One entry per
 // non-wildcard alias resolved from the user's OpenSSH config.
+/** The RDP settings the form shows as switches. */
+type RdpSwitch = "hidpi" | "clipboard" | "files" | "sound";
+
 type ImportedHost = {
   host_alias: string;
   hostname: string;
@@ -24,6 +27,18 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
   // A serial server (COM port or /dev tty, schema 7): the SSH-only parts of
   // the form are hidden, and Rust clears them when saving whatever is sent.
   const isSerial = newNode.connectionType === "serial";
+  // An RDP server (schema 8): address, port, a password login and display
+  // settings; Rust clears the rest of SSH when saving.
+  const isRdp = newNode.connectionType === "rdp";
+  // Switching kind moves the port between the two usual ones and drops an
+  // SSH key login, which RDP cannot use.
+  const setKind = (kind: "ssh" | "serial" | "rdp") => {
+    const port = kind === "rdp" && newNode.port === 22 ? RDP_PORT : kind === "ssh" && newNode.port === RDP_PORT ? 22 : newNode.port;
+    const authType = kind === "rdp" && newNode.authType === "custom_key" ? "custom_pass" : newNode.authType;
+    setNewNode({ ...newNode, connectionType: kind, port, authType });
+  };
+  const rdpSize = newNode.rdp?.width ? `${newNode.rdp.width}x${newNode.rdp.height}` : "fit";
+  const rdpCustom = !!newNode.rdp?.width && !COMMON_SIZES.some(([w, h]) => w === newNode.rdp.width && h === newNode.rdp.height);
   const [newFolderName, setNewFolderName] = useState("");
   const [folderError, setFolderError] = useState<string | null>(null);
 
@@ -236,7 +251,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 existing server is a rename/reconfigure flow, not an import.
                 Available on Android too, where the window offers only the
                 "Paste PuTTY / MobaXterm / JSON" source (no ~/.ssh/config). */}
-            {!isEditMode && !isSerial && (
+            {!isEditMode && !isSerial && !isRdp && (
               <button
                 onClick={openImportModal}
                 title="Import hosts from an OpenSSH config (~/.ssh/config), PuTTY (.reg export), MobaXterm (.mxtsessions) or a JSON list"
@@ -256,26 +271,27 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         <div className="p-6 flex-1 overflow-y-auto custom-scrollbar space-y-6">
           {formError && <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-500 text-[12px] font-bold">{formError}</div>}
 
-          {/* SSH or a serial port. Serial is desktop only (owner decision
-              2026-11-13); on Android a serial server made on a computer
-              still shows what it is, without the choice. */}
-          {(!IS_ANDROID || isSerial) && (
+          {/* SSH, a serial port or RDP. Serial and RDP are desktop only
+              (owner decisions 2026-11-13, 2026-11-15); on Android a server of
+              either kind made on a computer still shows what it is, without
+              the choice. */}
+          {(!IS_ANDROID || isSerial || isRdp) && (
             <div className="flex items-center gap-1 p-1 bg-[#1a1a1e] rounded-lg border border-white/10 w-fit" role="radiogroup" aria-label="Connection">
-              {(["ssh", "serial"] as const).map((kind) => (
+              {(["ssh", "serial", "rdp"] as const).map((kind) => (
                 <button
                   key={kind}
                   type="button"
                   role="radio"
                   aria-checked={newNode.connectionType === kind}
                   disabled={IS_ANDROID}
-                  onClick={() => setNewNode({ ...newNode, connectionType: kind })}
+                  onClick={() => setKind(kind)}
                   className={`h-7 px-3 rounded-md text-[10.5px] font-bold uppercase tracking-wider transition-all ${
                     newNode.connectionType === kind
                       ? "bg-primary/15 text-primary border border-primary/30"
                       : "text-zinc-400 border border-transparent hover:text-white hover:bg-white/[0.04]"
                   }`}
                 >
-                  {kind === "ssh" ? "SSH" : "Serial"}
+                  {kind === "ssh" ? "SSH" : kind === "serial" ? "Serial" : "RDP"}
                 </button>
               ))}
             </div>
@@ -370,7 +386,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               >
                 <option value="vault" className="bg-[#121215] text-primary">Use a saved login</option>
                 <option value="custom_pass" className="bg-[#121215] text-primary">Type a password</option>
-                <option value="custom_key" className="bg-[#121215] text-primary">Use an SSH key</option>
+                {!isRdp && <option value="custom_key" className="bg-[#121215] text-primary">Use an SSH key</option>}
               </select>
             </div>
 
@@ -382,7 +398,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     <label className="text-[11px] font-bold text-zinc-400 ml-1">Saved login</label>
                     <select className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" value={newNode.credentialId} onChange={e => setNewNode({ ...newNode, credentialId: e.target.value })}>
                       <option value="" className="bg-[#1a1a1e] text-zinc-500">-- Pick one --</option>
-                      {credentials?.map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-[#1a1a1e] text-zinc-300">{c.name} ({c.username})</option>)}
+                      {credentials?.filter((c: any) => !isRdp || c.auth_type !== 'key').map((c: any) => <option key={c.id} value={c.id.toString()} className="bg-[#1a1a1e] text-zinc-300">{c.name} ({c.username})</option>)}
                     </select>
                   </div>
                   {selectedCred && (
@@ -401,7 +417,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <div className="space-y-3 animate-in fade-in">
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">Username</label>
-                  <input type="text" placeholder="root" value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
+                  <input type="text" placeholder={isRdp ? "user, DOMAIN\\user or user@domain" : "root"} value={newNode.username || ""} onChange={e => setNewNode({ ...newNode, username: e.target.value })} className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner" />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-[11px] font-bold text-zinc-400 ml-1">Password</label>
@@ -409,7 +425,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                     value={newNode.password || ""}
                     onChange={(v) => setNewNode({ ...newNode, password: v, password_dirty: true })}
                     className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
-                    placeholder="••••••"
+                    placeholder={isRdp ? "Leave empty to be asked when connecting" : "••••••"}
                   />
                 </div>
               </div>
@@ -433,9 +449,215 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
           </div>
           )}
 
+          {/* RDP: the desktop's size and how the login is protected. */}
+          {isRdp && (
+          <div className="pt-5 border-t border-white/5 space-y-4">
+            <div className="flex justify-between items-center gap-3">
+              <label className="text-[11px] font-bold text-zinc-400 shrink-0">Desktop size</label>
+              <select
+                className="flex-1 min-w-0 max-w-[220px] h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                value={rdpCustom ? "custom" : rdpSize}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v === "fit") setNewNode({ ...newNode, rdp: { ...newNode.rdp, width: 0, height: 0 } });
+                  else if (v === "custom") setNewNode({ ...newNode, rdp: { ...newNode.rdp, width: newNode.rdp.width || 1024, height: newNode.rdp.height || 768 } });
+                  else {
+                    const [w, h] = v.split("x").map((n) => parseInt(n, 10));
+                    setNewNode({ ...newNode, rdp: { ...newNode.rdp, width: w, height: h } });
+                  }
+                }}
+              >
+                <option value="fit" className="bg-[#1a1a1e]">Fit the tab</option>
+                {COMMON_SIZES.map(([w, h]) => <option key={`${w}x${h}`} value={`${w}x${h}`} className="bg-[#1a1a1e]">{w} × {h}</option>)}
+                <option value="custom" className="bg-[#1a1a1e]">Other size…</option>
+              </select>
+            </div>
+            {rdpCustom && (
+              <div className="grid grid-cols-2 gap-3 animate-in fade-in">
+                {(["width", "height"] as const).map((side) => (
+                  <div key={side} className="space-y-1.5">
+                    <label className="text-[11px] font-bold text-zinc-400 ml-1">{side === "width" ? "Width" : "Height"}</label>
+                    <input
+                      type="number"
+                      min={MIN_SIZE}
+                      max={MAX_SIZE}
+                      className="w-full h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                      value={Number.isNaN(newNode.rdp[side]) ? "" : newNode.rdp[side]}
+                      onChange={(e) => setNewNode({ ...newNode, rdp: { ...newNode.rdp, [side]: parseInt(e.target.value, 10) } })}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-[10.5px] text-zinc-500 leading-snug -mt-1">
+              {newNode.rdp?.width
+                ? "The desktop keeps this size; a smaller tab shows it scaled down."
+                : "The desktop takes the tab's size when you connect."}
+            </p>
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold text-zinc-300">Require NLA</div>
+                <div className="text-[10.5px] text-zinc-500 leading-snug">
+                  Network Level Authentication: the login is checked before the server starts a session, and the server cannot lower it to plain TLS. Turn off only for servers without NLA, such as xrdp.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewNode({ ...newNode, rdp: { ...newNode.rdp, nla: !newNode.rdp.nla } })}
+                role="switch"
+                aria-label="Require NLA"
+                aria-checked={!!newNode.rdp?.nla}
+                className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${newNode.rdp?.nla ? "bg-primary" : "bg-amber-500"}`}
+              >
+                <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${newNode.rdp?.nla ? "translate-x-5" : "translate-x-0"}`} />
+              </button>
+            </div>
+            {([
+              ["hidpi", "Match this screen's scale", "On a scaled screen (125 %, 150 %…), a desktop that fits the tab uses the screen's own pixels and Windows' scaling, so text is sharp at its usual size."],
+              ["clipboard", "Share the clipboard", "Text and pictures go both ways. The server gets what is in your clipboard each time you come back to its desktop, and can put text or pictures in your clipboard while you use it."],
+              ...(newNode.rdp?.clipboard
+                ? [["files", "Files in the clipboard", "Copy files here and paste them there (Ctrl+C, Ctrl+V), and back. The server can fetch the files you copied each time you come back to its desktop; files copied there are fetched while you use it, ready to paste."]]
+                : []),
+              ["sound", "Play the server's sound", "The remote desktop's sound plays on this computer."],
+            ] as [RdpSwitch, string, string][]).map(([key, label, hint]) => (
+              <div key={key} className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold text-zinc-300">{label}</div>
+                  <div className="text-[10.5px] text-zinc-500 leading-snug">{hint}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setNewNode({ ...newNode, rdp: { ...newNode.rdp, [key]: !newNode.rdp[key] } })}
+                  role="switch"
+                  aria-label={label}
+                  aria-checked={!!newNode.rdp?.[key]}
+                  className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${newNode.rdp?.[key] ? "bg-primary" : "bg-white/10"}`}
+                >
+                  <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${newNode.rdp?.[key] ? "translate-x-5" : "translate-x-0"}`} />
+                </button>
+              </div>
+            ))}
+            {/* Monitors: the tab, and the others in windows of their own
+                (Windows maximises and snaps per monitor). */}
+            <div className="space-y-1">
+              <div className="flex justify-between items-center gap-3">
+                <label className="text-[11px] font-bold text-zinc-400 shrink-0">Monitors</label>
+                <select
+                  className="flex-1 min-w-0 max-w-[220px] h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                  value={newNode.rdp?.monitors ?? 1}
+                  onChange={(e) => setNewNode({ ...newNode, rdp: { ...newNode.rdp, monitors: parseInt(e.target.value, 10) } })}
+                >
+                  {Array.from({ length: MAX_MONITORS }, (_, i) => i + 1).map((n) => (
+                    <option key={n} value={n} className="bg-[#1a1a1e]">{n === 1 ? "1 (the tab)" : `${n} (the tab and ${n - 1} window${n > 2 ? "s" : ""})`}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="text-[10.5px] text-zinc-500 leading-snug">
+                The server sees real monitors: windows maximise and snap on each. Each one after the first opens in a window of its own, which you can put on another screen and make full screen.
+              </p>
+            </div>
+            {/* A folder of this computer the server sees as a drive. Rust
+                checks it again when connecting (not your home folder, not a
+                system folder), and refuses writes unless they are allowed. */}
+            <div className="space-y-1.5">
+              <div className="flex justify-between items-center gap-3">
+                <label className="text-[11px] font-bold text-zinc-400 shrink-0">Shared folder</label>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className={`truncate font-mono text-[11px] ${newNode.rdp?.drive ? "text-zinc-300" : "text-zinc-600"}`} title={newNode.rdp?.drive || undefined}>
+                    {newNode.rdp?.drive || "None"}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const picked: string | null = await invoke("pick_local_directory");
+                        if (picked) setNewNode({ ...newNode, rdp: { ...newNode.rdp, drive: picked } });
+                      } catch {
+                        /* no picker here (Android): nothing to share */
+                      }
+                    }}
+                    className="h-7 px-2.5 shrink-0 rounded-md text-[11px] font-bold text-zinc-300 border border-white/10 hover:bg-white/10 transition-all"
+                  >
+                    Browse…
+                  </button>
+                  {newNode.rdp?.drive && (
+                    <button
+                      type="button"
+                      onClick={() => setNewNode({ ...newNode, rdp: { ...newNode.rdp, drive: "", driveWritable: false } })}
+                      className="h-7 px-2.5 shrink-0 rounded-md text-[11px] font-bold text-zinc-400 border border-white/10 hover:text-red-400 hover:bg-white/10 transition-all"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+              <p className="text-[10.5px] text-zinc-500 leading-snug">
+                The server sees this folder as a drive, read-only unless you allow writing. Your home folder, a folder holding it, system folders, and folders that hold start-up folders, SSH keys and the like (~/.config, or Documents and AppData on Windows) cannot be shared: share a folder inside them. With writing allowed, the server can change anything in it.
+              </p>
+              {newNode.rdp?.drive && (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-zinc-300">Let the server change files</div>
+                    <div className="text-[10.5px] text-zinc-500 leading-snug">It can then change, create and delete files in this folder.</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNewNode({ ...newNode, rdp: { ...newNode.rdp, driveWritable: !newNode.rdp.driveWritable } })}
+                    role="switch"
+                    aria-label="Let the server change files"
+                    aria-checked={!!newNode.rdp?.driveWritable}
+                    className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${newNode.rdp?.driveWritable ? "bg-amber-500" : "bg-white/10"}`}
+                  >
+                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${newNode.rdp?.driveWritable ? "translate-x-5" : "translate-x-0"}`} />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between items-center gap-3">
+                <label className="text-[11px] font-bold text-zinc-400 shrink-0">Performance</label>
+                <select
+                  className="flex-1 min-w-0 max-w-[220px] h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                  value={newNode.rdp?.performance ?? "balanced"}
+                  onChange={(e) => setNewNode({ ...newNode, rdp: { ...newNode.rdp, performance: e.target.value } })}
+                >
+                  {PERFORMANCES.map((p) => <option key={p.value} value={p.value} className="bg-[#1a1a1e]">{p.label}</option>)}
+                </select>
+              </div>
+              <p className="text-[10.5px] text-zinc-500 leading-snug">{PERFORMANCES.find((p) => p.value === newNode.rdp?.performance)?.hint}</p>
+            </div>
+            {/* Through an SSH server (`ssh -J`): reach a desktop that is not
+                exposed, over that server's encrypted connection. */}
+            <div className="space-y-1">
+              <div className="flex justify-between items-center gap-3">
+                <label className="text-[11px] font-bold text-zinc-400 shrink-0">Jump via</label>
+                <select
+                  className="flex-1 min-w-0 h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner"
+                  value={newNode.jumpHostId || ""}
+                  onChange={(e) => setNewNode({ ...newNode, jumpHostId: e.target.value })}
+                >
+                  <option value="" className="bg-[#1a1a1e] text-zinc-500">Direct — no jump host</option>
+                  {(servers || [])
+                    .filter((s: any) => s.id !== newNode.id && !isNotSsh(s))
+                    .map((s: any) => (
+                      <option key={s.id} value={s.id.toString()} className="bg-[#1a1a1e] text-zinc-300">
+                        {s.name} ({s.host})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              {newNode.jumpHostId && (
+                <p className="text-[10.5px] text-zinc-500 leading-snug">
+                  The jump host's key must already be trusted and its login saved (connect to it once in an SSH tab): no question can be asked on the way.
+                </p>
+              )}
+            </div>
+          </div>
+          )}
+
           <div className="pt-5 border-t border-white/5 space-y-4">
             {/* Proxy, jump host, algorithms, terminal only, tunnels and mirrors belong to SSH. */}
-            {!isSerial && (<>
+            {!isSerial && !isRdp && (<>
             <div className="flex justify-between items-center">
               <label className="text-[11px] font-bold text-zinc-400">Proxy</label>
               <select className="bg-transparent text-[12px] font-bold text-zinc-300 outline-none cursor-pointer" value={newNode.proxyType} onChange={e => setNewNode({ ...newNode, proxyType: e.target.value })}>
@@ -477,7 +699,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               >
                 <option value="" className="bg-[#1a1a1e] text-zinc-500">Direct — no jump host</option>
                 {(servers || [])
-                  .filter((s: any) => s.id !== newNode.id && !isSerialServer(s))
+                  .filter((s: any) => s.id !== newNode.id && !isNotSsh(s))
                   .map((s: any) => (
                     <option key={s.id} value={s.id.toString()} className="bg-[#1a1a1e] text-zinc-300">
                       {s.name} ({s.host})
@@ -713,6 +935,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <div className="text-[10.5px] text-zinc-500 leading-snug">
                   {isSerial
                     ? "Open this port automatically when the app launches."
+                    : isRdp
+                    ? "Connect to this desktop automatically when the app launches."
                     : "Open + connect this node automatically when the app launches."}
                 </div>
               </div>
@@ -755,7 +979,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
 
             {/* On-connect commands — auto-typed into the FIRST terminal the
                 first time you connect to this server (not on reconnects, not
-                on extra shells you open later). One command per line. */}
+                on extra shells you open later). One command per line. An RDP
+                server has no terminal. */}
+            {!isRdp && (
             <div className="space-y-1.5 pt-1">
               <label className="text-[11px] font-bold text-zinc-400 ml-1 flex items-center gap-2">
                 <span>Run on connect</span>
@@ -772,6 +998,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 className="w-full bg-[#1a1a1e] rounded-lg p-3 text-[12px] text-white border border-white/10 outline-none focus:border-primary/50 focus:bg-[#232328] transition-all shadow-inner font-mono leading-relaxed resize-y"
               />
             </div>
+            )}
           </div>
         </div>
 

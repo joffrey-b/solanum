@@ -1,0 +1,20 @@
+# The application commands an RDP monitor window may call (capabilities/rdp-monitor.json).
+#
+# A monitor window (label `rdp-monitor-*`, opened by rdp_open_monitors) shows
+# one monitor of an RDP session beside its tab: it attaches its channel, says
+# what it drew and its size, and sends the pointer and the keys. Each command
+# accepts a call only from that monitor's own window (`rdp::may_drive`), and
+# its closing is seen by Rust, not reported by the page. Nothing else: no
+# profile, vault or other command reaches it. `npm run check:ipc` and the
+# `ui_commands_permission_grants_exactly_the_registered_commands` unit test
+# keep this list honest.
+
+[[permission]]
+identifier = "rdp-monitor-commands"
+description = "What an RDP monitor window calls, for its own monitor only: attach its channel, acknowledge, resize, input."
+commands.allow = [
+  "rdp_ack",
+  "rdp_input",
+  "rdp_monitor_attach",
+  "rdp_resize",
+]

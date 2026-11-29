@@ -277,15 +277,40 @@ function npmSection(texts) {
   return lines;
 }
 
+// zlib's notice, from the copy of zlib libz-sys carries and compiles into the
+// Windows build (the other systems link their own zlib): it sits in zlib.h,
+// not in a licence file the crate section would find.
+function zlibNotice(crates, texts) {
+  const crate = crates.find((c) => c.name === "libz-sys");
+  if (!crate) return null;
+  const header = join(dirname(crate.manifest_path), "src/zlib/zlib.h");
+  if (!existsSync(header)) fail(`libz-sys ${crate.version} no longer ships src/zlib/zlib.h: find zlib's notice again.`);
+  const src = readFileSync(header, "utf8");
+  const notice = /Copyright \(C\)[\s\S]*?madler@alumni\.caltech\.edu/.exec(src);
+  const version = /version ([0-9][0-9.]*)/.exec(src);
+  if (!notice || !version) fail(`zlib's notice or version is no longer where it was in libz-sys ${crate.version}'s zlib.h.`);
+  const text = notice[0].split("\n").map((line) => line.replace(/^  /, "").trimEnd()).join("\n");
+  return { version: version[1], number: texts.add(text, `zlib ${version[1]}'s notice, from zlib.h in libz-sys ${crate.version}`) };
+}
+
 function otherSection(crates, texts) {
   const apache = standardTextFor("Apache-2.0", crates, texts);
   const mit = standardTextFor("MIT", crates, texts);
+  const zlib = zlibNotice(crates, texts);
   const gradle = readFileSync(join(root, "src-tauri/gen/android/app/build.gradle.kts"), "utf8");
   const android = [...gradle.matchAll(/^\s*implementation\("([^"]+)"\)/gm)].map((m) => m[1]).sort(byCodeUnit);
   return [
     `The Rust standard library  |  MIT OR Apache-2.0  |  ${refs([mit, apache])}`,
     "    Linked into every build.",
     "",
+    ...(zlib
+      ? [
+          `zlib ${zlib.version}  |  Zlib  |  ${refs([zlib.number])}`,
+          "    In the Windows build only, compiled from the copy libz-sys carries (the other",
+          "    systems use their own zlib).",
+          "",
+        ]
+      : []),
     `Android libraries  |  Apache-2.0  |  ${refs([apache])}`,
     "    In the APK only: these, and the AndroidX and Kotlin libraries they bring in.",
     ...android.map((library) => `    ${library}`),

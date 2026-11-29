@@ -2,7 +2,7 @@
 
 ## Desktop
 
-Requirements: Node 22.12 or newer (releases are built with 26), Rust 1.89 or newer (stable), [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. No OpenSSL or Perl is needed: the SSH stack is pure Rust.
+Requirements: Node 22.12 or newer (releases are built with 26), Rust 1.94 or newer (stable), [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS. No OpenSSL or Perl is needed: the SSH stack is pure Rust.
 
 ```bash
 git clone https://github.com/joffrey-b/solanum
@@ -45,6 +45,8 @@ npm run check:versions                  # every manifest names the same version;
 npm run check:licenses                  # THIRD-PARTY-LICENSES.txt matches the lockfiles (after a dependency change: npm run licenses)
 npm run build                           # typecheck + production frontend bundle
 cd src-tauri && cargo test --locked --lib   # Rust unit tests (vault crypto, profile files, sandbox policy, ...)
+bash scripts/ssh-test-server/run-live-tests.sh   # live SSH tests against throwaway sshd containers (Docker)
+bash scripts/rdp-test-server/run-live-tests.sh   # live RDP tests against a throwaway xrdp container (Docker); with SOLANUM_RDP_HOST/PORT/USER/PASSWORD set, a Windows server too
 ```
 
 Every push to `main` and every pull request runs these on GitHub Actions (`.github/workflows/ci.yml`, Linux and Windows) and on GitLab CI (`.gitlab-ci.yml`, which also builds the Linux and Windows installers and an Android APK), along with `cargo clippy`, where the correctness, suspicious and perf lints fail the build. Releases are built from `v*` tags by `.github/workflows/release.yml`, which signs the APK in a job of its own so that no dependency's build step shares a job with the key. All GitHub Actions are pinned to commit SHAs. Linux build dependencies for CI are installed by `scripts/ci-linux-deps.sh`.

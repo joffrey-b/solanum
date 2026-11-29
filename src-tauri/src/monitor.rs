@@ -324,6 +324,15 @@ impl Link {
     pub(crate) fn session(&self) -> &client::Handle<MonitorHandler> {
         &self.session
     }
+
+    /// Ends the connection, then the jump host's under it (a second each
+    /// at most: dropping them would end them too, without a goodbye).
+    #[cfg(not(target_os = "android"))]
+    pub(crate) async fn close(self) {
+        for handle in std::iter::once(self.session).chain(self._hop) {
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        }
+    }
 }
 
 /// The waits between reconnect attempts: shorter in tests.
@@ -1008,7 +1017,7 @@ pub(crate) fn prepare_login(auth: &NodeAuth) -> Result<Login, ConnectError> {
     let password = auth.password.clone().filter(|p| !p.is_empty());
     if key.is_none() && password.is_none() {
         return Err(ConnectError::NeedsUser(
-            "This server has no saved password or key, so a monitor cannot log in to it.".into(),
+            "This server has no saved password or key, so a monitor (or an RDP connection through it) cannot log in to it.".into(),
         ));
     }
     let password = if key.is_some() { None } else { password };
@@ -1043,34 +1052,58 @@ async fn connect_through(
     let tcp = tcp_within(&hop.host, hop.port, connect_timeout, "Connection").await.map_err(|e| on_hop(ConnectError::Down(e)))?;
     let _ = tcp.set_nodelay(true);
     let hop_link = establish(tcp, db, hop, hop_login, connect_timeout).await.map_err(on_hop)?;
-    let opened = tokio::time::timeout(
-        crate::ssh_connect::CHANNEL_OPEN_TIMEOUT,
-        hop_link.session.channel_open_direct_tcpip(target.host.clone(), u32::from(target.port), "127.0.0.1", 0),
-    )
-    .await;
-    let channel = match opened {
-        Ok(Ok(channel)) => channel,
-        Ok(Err(e)) => {
-            let why = format!(
-                "The jump host {}:{} could not open a channel to {}:{}: {}",
-                hop.host, hop.port, target.host, target.port, e
-            );
-            // Forwarding switched off on the jump host is a setting, not an outage.
-            return Err(match e {
-                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited) => ConnectError::NeedsUser(why),
-                _ => ConnectError::Down(why),
-            });
-        }
-        Err(_) => {
-            return Err(ConnectError::Down(format!(
-                "The jump host {}:{} did not open a channel to {}:{} within {} seconds",
-                hop.host, hop.port, target.host, target.port, crate::ssh_connect::CHANNEL_OPEN_TIMEOUT.as_secs()
-            )))
-        }
-    };
+    let channel = open_direct(&hop_link.session, hop, &target.host, target.port).await?;
     let mut link = establish(channel.into_stream(), db, target, login, connect_timeout).await?;
     link._hop = Some(hop_link.session);
     Ok(link)
+}
+
+/// A `direct-tcpip` channel from the jump host `hop` to `host:port`.
+async fn open_direct(
+    session: &client::Handle<MonitorHandler>,
+    hop: &NodeAuth,
+    host: &str,
+    port: u16,
+) -> Result<russh::Channel<client::Msg>, ConnectError> {
+    let opened = tokio::time::timeout(
+        crate::ssh_connect::CHANNEL_OPEN_TIMEOUT,
+        session.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
+    )
+    .await;
+    match opened {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(e)) => {
+            let why = format!("The jump host {}:{} could not open a channel to {}:{}: {}", hop.host, hop.port, host, port, e);
+            // Forwarding switched off on the jump host is a setting, not an outage.
+            Err(match e {
+                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited) => ConnectError::NeedsUser(why),
+                _ => ConnectError::Down(why),
+            })
+        }
+        Err(_) => Err(ConnectError::Down(format!(
+            "The jump host {}:{} did not open a channel to {}:{} within {} seconds",
+            hop.host, hop.port, host, port, crate::ssh_connect::CHANNEL_OPEN_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+/// A TCP stream to `host:port` through the SSH server `hop` (`ssh -W`), for
+/// an RDP server behind it: logged in to by the monitors' rules (its host key
+/// already trusted, its saved login, no questions; its own proxy or jump host
+/// as for a session), then a `direct-tcpip` channel. The connection is
+/// returned with the stream, which lives only as long as it.
+#[cfg(not(target_os = "android"))]
+pub(crate) async fn stream_through(
+    db: &Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
+    hop: &NodeAuth,
+    host: &str,
+    port: u16,
+    connect_timeout: Duration,
+) -> Result<(Link, russh::ChannelStream<client::Msg>), ConnectError> {
+    let on_hop = |e: ConnectError| e.prefixed(&format!("Jump host {}:{}: ", hop.host, hop.port));
+    let link = connect_for_monitor(db, hop, connect_timeout).await.map_err(on_hop)?;
+    let channel = open_direct(&link.session, hop, host, port).await?;
+    Ok((link, channel.into_stream()))
 }
 
 /// Never asked: a monitor answers no keyboard-interactive questions.
@@ -1169,7 +1202,7 @@ where
             if !usable && !remaining_methods.is_empty() {
                 let offered: Vec<&str> = remaining_methods.iter().map(<&str>::from).collect();
                 return Err(ConnectError::NeedsUser(format!(
-                    "{} accepts only {} logins, which a monitor cannot use (it logs in with the saved {} and answers no questions).",
+                    "{} accepts only {} logins, which a monitor (or an RDP connection through it) cannot use: it logs in with the saved {} and answers no questions.",
                     target,
                     offered.join(", "),
                     if login.key.is_some() { "key" } else { "password" }

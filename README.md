@@ -27,6 +27,7 @@ Solanum is a free, open-source SSH and SFTP client. Each server gets one tabbed 
 - **One window per server**: terminal, SFTP, tunnels, folder mirror, Docker and live server info as tabs of the same session
 - **Many servers at once**: split view for two sessions side by side, a **Wall** that shows terminals from several servers in a grid, and **broadcast input** to type into several sessions at once
 - **Local shells** next to your SSH sessions: PowerShell, Command Prompt, WSL or Git Bash on Windows, your own shell on Linux and macOS
+- **Remote desktops** (desktop): Windows servers and xrdp over RDP in a tab, with NLA and the server's certificate pinned like a host key
 - **Network gear welcome**: Cisco switches and other devices that allow one channel per connection get a clean terminal session, old SHA-1 algorithms can be allowed for the servers that need them, and serial consoles open in a tab
 - **Encrypted vault**: your profiles are sealed with Argon2id and AES-256-GCM, on your device only
 - **Host import** from an OpenSSH config, PuTTY or MobaXterm: Add server → **Import hosts**
@@ -50,6 +51,7 @@ More screenshots are in [docs/screenshots](docs/screenshots).
 - **Run on connect**: commands typed into the first terminal when the server connects
 - **Autostart** servers when Solanum opens, and **Quick connect**: type an address and go (the server is added to your list for next time)
 - **Serial consoles** (desktop): a COM port or `/dev/tty*` device as a server or in Quick connect, with speed, data bits, parity, stop bits and flow control as in PuTTY, and **Send break**
+- **RDP** (desktop): a Windows server or xrdp as a server or in Quick connect; the desktop follows the tab (or keeps a size you choose) and stays sharp on a scaled screen, goes full screen with a ribbon of controls, shares the clipboard (text, pictures, and files with Ctrl+C / Ctrl+V), plays the server's sound, can share a folder (read-only unless you allow writing), gives the server up to four monitors (the others in windows of their own), can go through an SSH jump host, and connects again by itself after a network drop
 - **Import hosts** (Add server → Import hosts) from an OpenSSH config, PuTTY (`.reg`), MobaXterm (`.mxtsessions`) or a JSON list: each host's name, address, port and user, never a password or key
 - **Terminal only**, for devices that allow one channel per connection: Solanum recognises Cisco devices by itself and offers to remember any other, so SFTP, Info and Docker step aside instead of failing
 - **Local shell tabs** (desktop): your login shell or another from your system's list, PowerShell, PowerShell 7, Command Prompt, WSL or Git Bash on Windows. Each one asks first, in a system dialog
@@ -181,11 +183,11 @@ The same Rust core, SSH stack and vault format as on the desktop, for phones, ta
 ## Security
 
 - Profiles are encrypted on your device with Argon2id and AES-256-GCM. The key is in memory only while a profile is unlocked, and is wiped when you lock it or quit
-- Host keys are pinned on first use. SHA-1 algorithms are refused unless you allow them for a server
+- Host keys, and RDP servers' certificates, are pinned on first use, and nothing is sent to a server whose key or certificate changed until you accept it. SHA-1 algorithms are refused unless you allow them for a server
 - What a server sends is treated as untrusted: file names cannot leave the folder you download to, programs are never opened, and opening a file or starting a local shell asks first in a system dialog
 - On Linux the window runs in WebKit's sandbox where the system allows it (the `.deb`, `.rpm` and Arch packages on a normal desktop; not the AppImage)
 
-**What leaves your machine:** your SSH connections, to the hosts you configured, and one anonymous request to GitHub's releases API to see whether a newer version exists, once per launch and when you press **Check for updates** in About. It sends nothing from your vault; GitHub sees your IP address, the time and the version asking. It cannot be turned off, but blocking it affects nothing else. Installing on Windows can add one connection: where Microsoft's WebView2 runtime is missing (some Windows 10 installs), the installer downloads it from Microsoft ([details](SECURITY.md#known-limitations)).
+**What leaves your machine:** your SSH and RDP connections, to the hosts you configured, and one anonymous request to GitHub's releases API to see whether a newer version exists, once per launch and when you press **Check for updates** in About. It sends nothing from your vault; GitHub sees your IP address, the time and the version asking. It cannot be turned off, but blocking it affects nothing else. Installing on Windows can add one connection: where Microsoft's WebView2 runtime is missing (some Windows 10 installs), the installer downloads it from Microsoft ([details](SECURITY.md#known-limitations)).
 
 [SECURITY.md](SECURITY.md) has the rest: how to report a vulnerability, what Solanum protects and what it does not, its defences in detail, and its **known limitations**.
 
@@ -217,7 +219,7 @@ No. The APK is on the [releases page](https://github.com/joffrey-b/solanum/relea
 
 ## Build from source
 
-You need Node 22.12 or newer, Rust 1.89 or newer, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your system. The SSH stack is pure Rust, so there is no OpenSSL or Perl to install.
+You need Node 22.12 or newer, Rust 1.94 or newer, and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your system. The SSH stack is pure Rust, so there is no OpenSSL or Perl to install.
 
 ```bash
 git clone https://github.com/joffrey-b/solanum

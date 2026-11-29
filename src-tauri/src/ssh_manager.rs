@@ -268,6 +268,9 @@ pub struct SshState {
     pub(crate) channel_gates: crate::ChannelGateMap,
     /// Bumped when a profile teardown starts and again when it ends (F-013).
     pub(crate) profile_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// The open profile's RDP sessions (`rdp.rs`): stopped by their tab and
+    /// all together by the profile teardown.
+    pub(crate) rdp_sessions: Arc<crate::rdp::RdpSessions>,
 }
 
 /// The profile epoch seen when some work for the open profile started. Work
@@ -317,6 +320,7 @@ impl SshState {
             session_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             channel_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             profile_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            rdp_sessions: Arc::new(crate::rdp::RdpSessions::new()),
         }
     }
 

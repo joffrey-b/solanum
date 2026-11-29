@@ -1,5 +1,6 @@
-import { Search, Plus, Server, Globe, Folder, FolderPlus, ChevronLeft, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, Pin, PinOff, TerminalSquare, Cable } from "lucide-react";
+import { Search, Plus, Server, Globe, Folder, FolderPlus, ChevronLeft, Trash2, Edit2, Zap, Check, X, Copy, GripVertical, Pin, PinOff, TerminalSquare, Cable, Monitor } from "lucide-react";
 import { serialCardLabel, serialFromServer } from "../util/serialSettings";
+import { isRdpServer, rdpCardLabel } from "../util/rdpSettings";
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useConfirm } from "../ui/confirm";
@@ -319,6 +320,11 @@ export const NodeGrid = ({ servers, folders, activeFolderId: activeFolderIdProp,
               <>
                 <Cable size={10} className="text-zinc-400 shrink-0" />
                 <span className="text-[10.5px] text-zinc-300 font-mono truncate">{serialCardLabel(s)}</span>
+              </>
+            ) : isRdpServer(s) ? (
+              <>
+                <Monitor size={10} className="text-zinc-400 shrink-0" />
+                <span className="text-[10.5px] text-zinc-300 font-mono truncate">RDP · {rdpCardLabel(s)}</span>
               </>
             ) : (
               <>
@@ -662,7 +668,7 @@ export const NodeGrid = ({ servers, folders, activeFolderId: activeFolderIdProp,
               <h3 className="font-bold text-zinc-100 text-[13px] truncate tracking-tight leading-tight">{draggedServer.name}</h3>
               <div className="flex items-center gap-1 mt-0.5">
                 <Globe size={10} className="text-zinc-400 shrink-0" />
-                <span className="text-[10.5px] text-zinc-300 font-mono truncate">{serialCardLabel(draggedServer) ?? draggedServer.host}</span>
+                <span className="text-[10.5px] text-zinc-300 font-mono truncate">{serialCardLabel(draggedServer) ?? (isRdpServer(draggedServer) ? `RDP · ${rdpCardLabel(draggedServer)}` : draggedServer.host)}</span>
               </div>
             </div>
           </div>

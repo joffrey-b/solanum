@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const MODULES = ["secretPrompt", "terminalInput", "highlight", "dialogQueue", "tauriEvents", "liveStream", "profileStorage", "terminalOnly", "updateCheck", "formatSize", "serialSettings"];
+const MODULES = ["secretPrompt", "terminalInput", "highlight", "dialogQueue", "tauriEvents", "liveStream", "profileStorage", "terminalOnly", "updateCheck", "formatSize", "serialSettings", "rdpSettings", "rdpKeys", "rdpWire", "rdpReconnect"];
 const TESTS = join(ROOT, "tests", "util");
 const SCRIPT_TESTS = join(ROOT, "tests", "scripts");
 

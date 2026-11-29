@@ -249,6 +249,124 @@ fn mirror_root_problem_for(path: &Path, os: LocalOs, home: Option<&Path>) -> Opt
         .map(|why| format!("The mirror cannot write into this folder. {}", why))
 }
 
+/// Why `path` may not be an RDP session's shared folder, if it may not (a
+/// phrase: the caller names the folder). The folder mirror's rule (an
+/// existing folder, not the filesystem root, the home folder or a folder
+/// holding it, nothing inside it the write policy refuses), and one more: it
+/// may not hold anything the policy protects either (`~/.config`; `Documents`
+/// and `AppData` on Windows), by name and where those entries really are
+/// (`protected_locations_for`: a linked `~/.ssh`, OneDrive's Documents).
+/// The mirror checks every file it writes, so it may take such a folder
+/// (F-008); IronRDP's backend writes whatever the server asks inside the
+/// share, so with writing allowed a server could plant what runs at the next
+/// login (D-002). Read-only, such a folder would give credentials away.
+// RDP's shared folder only: no RDP on Android yet.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn share_root_problem(path: &Path) -> Option<String> {
+    let os = LocalOs::current();
+    let home = home_for_policy();
+    let base = directories::BaseDirs::new();
+    let documents = directories::UserDirs::new().and_then(|u| u.document_dir().map(Path::to_path_buf));
+    let protected = protected_locations_for(
+        os,
+        home.as_deref(),
+        base.as_ref().map(|b| b.config_dir()),
+        base.as_ref().map(|b| b.data_dir()),
+        base.as_ref().map(|b| b.data_local_dir()),
+        documents.as_deref(),
+    );
+    share_root_problem_for(path, os, home.as_deref(), &protected)
+}
+
+/// Where the entries the write policy protects really are, as this system
+/// resolves them (D-002, review): the home folder's (`HOME_SENSITIVE`, and on
+/// Windows `HOME_SENSITIVE_WINDOWS`) through any link (dotfiles kept in
+/// another folder), the same entries under the configuration and data
+/// folders the system names (`XDG_CONFIG_HOME` elsewhere), and on Windows the
+/// PowerShell profiles in the real Documents (OneDrive's, a redirected one,
+/// one under another name) and the start-up and PATH folders in the real
+/// AppData. A missing entry counts too, from its nearest existing folder: a
+/// writable share could make it.
+// RDP's shared folder only: no RDP on Android yet.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn protected_locations_for(
+    os: LocalOs,
+    home: Option<&Path>,
+    config: Option<&Path>,
+    data: Option<&Path>,
+    local: Option<&Path>,
+    documents: Option<&Path>,
+) -> Vec<PathBuf> {
+    let join = |base: &Path, rel: &str| rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c));
+    let windows: &[&str] = if os == LocalOs::Windows { HOME_SENSITIVE_WINDOWS } else { &[] };
+    let mut wanted = Vec::new();
+    if let Some(home) = home {
+        wanted.extend(HOME_SENSITIVE.iter().chain(windows).map(|rel| join(home, rel)));
+    }
+    for rel in HOME_SENSITIVE {
+        if let (Some(config), Some(rest)) = (config, rel.strip_prefix(".config/")) {
+            wanted.push(join(config, rest));
+        }
+        if let (Some(data), Some(rest)) = (data, rel.strip_prefix(".local/share/")) {
+            wanted.push(join(data, rest));
+        }
+    }
+    if os == LocalOs::Windows {
+        if let Some(documents) = documents {
+            wanted.extend(["PowerShell", "WindowsPowerShell"].map(|d| documents.join(d)));
+        }
+        if let Some(data) = data {
+            wanted.push(join(data, "Microsoft/Windows"));
+        }
+        if let Some(local) = local {
+            wanted.extend(["Microsoft/Windows", "Microsoft/WindowsApps"].map(|d| join(local, d)));
+        }
+    }
+    wanted.iter().filter_map(|p| resolve_with_new_tail(p).ok()).collect()
+}
+
+// RDP's shared folder only: no RDP on Android yet.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn share_root_problem_for(path: &Path, os: LocalOs, home: Option<&Path>, protected: &[PathBuf]) -> Option<String> {
+    if !path.is_absolute() {
+        return Some("it is not a full path".into());
+    }
+    let real = match path.canonicalize() {
+        Ok(real) => real,
+        Err(e) => return Some(format!("it cannot be used here ({e})")),
+    };
+    if !real.is_dir() {
+        return Some("it is not a folder".into());
+    }
+    if real.parent().is_none() {
+        return Some("it is the filesystem root".into());
+    }
+    let norm = normalize_for_policy(&real.to_string_lossy());
+    if home.is_some_and(|h| is_at_or_under(&normalize_for_policy(&h.to_string_lossy()), &norm)) {
+        return Some("it is your home folder or a folder that holds it".into());
+    }
+    let inside = "it is, or is inside, a system, start-up or key folder (such as ~/.ssh)";
+    let holds = "it holds start-up folders, SSH keys or the like (such as ~/.config, or Documents and AppData on Windows): share a folder inside it instead";
+    if check_policy(&real.join("solanum-share-check"), LocalAccess::Write, os, home).is_err() {
+        return Some(inside.into());
+    }
+    if check_policy(&real, LocalAccess::Write, os, home).is_err() {
+        return Some(holds.into());
+    }
+    // The same entries where they really are (links, moved folders).
+    for p in protected {
+        let at = normalize_for_policy(&p.to_string_lossy());
+        if is_at_or_under(&norm, &at) {
+            return Some(inside.into());
+        }
+        if is_at_or_under(&at, &norm) {
+            return Some(holds.into());
+        }
+    }
+    None
+}
+
+
 /// What a webview-supplied local path is about to be used for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalAccess {

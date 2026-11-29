@@ -28,11 +28,18 @@ interface Props {
   /// A serial port (desktop only): saved as a node, then opened. Rejects
   /// with the reason the node could not be saved.
   onSerialConnect?: (settings: SerialSettings) => Promise<void>;
+  /// An RDP server (desktop only): saved as a node with its own login, then
+  /// opened. Rejects with the reason the node could not be saved.
+  onRdpConnect?: (target: { host: string; port: number; username: string; password: string }) => Promise<void>;
 }
 
-const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Props) => {
+type Kind = "ssh" | "serial" | "rdp";
+
+const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect, onRdpConnect }: Props) => {
   const serialOffered = !!onSerialConnect && !IS_ANDROID;
-  const [kind, setKind] = useState<"ssh" | "serial">("ssh");
+  const rdpOffered = !!onRdpConnect && !IS_ANDROID;
+  const kinds: Kind[] = ["ssh", ...(serialOffered ? ["serial" as const] : []), ...(rdpOffered ? ["rdp" as const] : [])];
+  const [kind, setKind] = useState<Kind>("ssh");
   const [serial, setSerial] = useState<SerialSettings>(defaultSerial());
   const [busy, setBusy] = useState(false);
   const [host, setHost] = useState("");
@@ -72,6 +79,18 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
     if (!host.trim()) { setErr("Host is required"); return; }
     if (!username.trim()) { setErr("Username is required"); return; }
     if (!port || port < 1 || port > 65535) { setErr("Port must be 1–65535"); return; }
+    if (kind === "rdp" && onRdpConnect) {
+      setBusy(true);
+      try {
+        await onRdpConnect({ host: host.trim(), port, username: username.trim(), password });
+        reset();
+      } catch (e) {
+        setErr(String(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (authMode === "password" && !password) { setErr("Password is required"); return; }
     if (authMode === "key" && !privateKey.trim()) { setErr("Private key body is required"); return; }
 
@@ -105,19 +124,27 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
             </div>
           )}
 
-          {serialOffered && (
+          {kinds.length > 1 && (
             <div className="flex items-center gap-1.5 bg-white/[0.03] border border-white/10 rounded-lg p-1" role="radiogroup" aria-label="Connection">
-              {(["ssh", "serial"] as const).map((k) => (
+              {kinds.map((k) => (
                 <button
                   key={k}
                   role="radio"
                   aria-checked={kind === k}
-                  onClick={() => { setKind(k); setErr(null); }}
+                  onClick={() => {
+                    setKind(k);
+                    setErr(null);
+                    // The usual port and user of each kind, unless typed.
+                    if (k === "rdp" && port === 22) setPort(3389);
+                    if (k === "ssh" && port === 3389) setPort(22);
+                    if (k === "rdp" && username === "root") setUsername("");
+                    if (k === "ssh" && !username) setUsername("root");
+                  }}
                   className={`flex-1 h-7 rounded text-[10.5px] font-bold uppercase tracking-wider transition-colors ${
                     kind === k ? "bg-primary/20 text-primary" : "text-zinc-400 hover:text-zinc-100"
                   }`}
                 >
-                  {k === "ssh" ? "SSH" : "Serial"}
+                  {k === "ssh" ? "SSH" : k === "serial" ? "Serial" : "RDP"}
                 </button>
               ))}
             </div>
@@ -154,7 +181,7 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
               <input
                 type="number"
                 value={port}
-                onChange={(e) => setPort(parseInt(e.target.value) || 22)}
+                onChange={(e) => setPort(parseInt(e.target.value) || (kind === "rdp" ? 3389 : 22))}
                 className="w-full h-9 px-3 bg-zinc-900/60 border border-white/10 rounded-lg text-[12.5px] text-zinc-50 outline-none focus:border-primary/50"
               />
             </div>
@@ -166,12 +193,13 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
             <input
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="root"
+              placeholder={kind === "rdp" ? "user, DOMAIN\\user or user@domain" : "root"}
               className="w-full h-9 px-3 bg-zinc-900/60 border border-white/10 rounded-lg text-[12.5px] text-zinc-50 outline-none focus:border-primary/50"
             />
           </div>
 
-          {/* Auth mode toggle */}
+          {/* Auth mode toggle: RDP takes a password only. */}
+          {kind !== "rdp" && (
           <div className="pt-1">
             <div className="flex items-center gap-1.5 bg-white/[0.03] border border-white/10 rounded-lg p-1">
               <button
@@ -196,14 +224,15 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
               </button>
             </div>
           </div>
+          )}
 
-          {authMode === "password" ? (
+          {authMode === "password" || kind === "rdp" ? (
             <div className="space-y-1 animate-in fade-in">
               <label className="text-[10px] font-bold text-zinc-300 uppercase tracking-wider ml-0.5">Password</label>
               <PasswordField
                 value={password}
                 onChange={setPassword}
-                placeholder="••••••"
+                placeholder={kind === "rdp" ? "Leave empty to be asked when connecting" : "••••••"}
                 onKeyDown={(e: any) => e.key === "Enter" && connect()}
                 className="w-full h-9 px-3 bg-zinc-900/60 border border-white/10 rounded-lg text-[12.5px] text-primary outline-none focus:border-primary/50"
               />
@@ -245,7 +274,7 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect }: Prop
             disabled={busy}
             className="flex-1 h-10 rounded-lg disabled:opacity-50 text-[11.5px] font-bold uppercase tracking-wider bg-primary text-black hover:shadow-[0_0_20px_rgba(var(--primary),0.3)] flex items-center justify-center gap-2"
           >
-            <Zap size={14} /> {kind === "serial" && serialOffered ? "Open port" : "Connect"}
+            <Zap size={14} /> {kind === "serial" ? "Open port" : "Connect"}
           </button>
           <button onClick={close} className="h-10 px-4 rounded-lg text-[11.5px] font-bold uppercase tracking-wider bg-white/5 text-zinc-200 border border-white/10 hover:bg-white/10">
             Cancel

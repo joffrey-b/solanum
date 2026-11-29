@@ -31,6 +31,8 @@ import SettingsPanel from "./components/SettingsPanel";
 import { SessionView } from "./components/SessionView";
 import LocalShellView from "./components/LocalShellView";
 import SerialView from "./components/SerialView";
+import RdpView from "./components/RdpView";
+import { RDP_PORT, RdpSettings, defaultRdp, isRdpServer, rdpCardLabel, rdpFromServer, rdpProblem, rdpSizeLabel } from "./util/rdpSettings";
 import LocalShellModal, { LocalShellOpts } from "./components/LocalShellModal";
 import MonitoringPanel from "./components/MonitoringPanel";
 import { ErrorBoundary } from "./ui/ErrorBoundary";
@@ -53,7 +55,14 @@ const appWindow = getCurrentWindow();
 // A fourth, `kind: 'serial'`, is a saved serial server's port (schema 7):
 // `serverId` is the saved node (Rust reads the port and settings from the
 // vault), `serial` only labels the header; it renders via SerialView.
-type Session = { id: string; serverId: number; serverName: string; mirrors?: string; runOnConnect?: string; quickAuth?: QuickAuth | null; kind?: 'local' | 'serial'; localShell?: LocalShellOpts; serial?: { port: string; summary: string } };
+// A fifth, `kind: 'rdp'`, is a saved RDP server (schema 8): Rust reads its
+// address, login and settings from the vault by `serverId`; `rdp` only labels
+// the header; it renders via RdpView.
+type Session = { id: string; serverId: number; serverName: string; mirrors?: string; runOnConnect?: string; quickAuth?: QuickAuth | null; kind?: 'local' | 'serial' | 'rdp'; localShell?: LocalShellOpts; serial?: { port: string; summary: string }; rdp?: { label: string; password?: string; fit?: boolean; monitors?: number } };
+
+/** The header label of an RDP tab: address, and the size when one is saved. */
+const rdpLabel = (server: any, settings: RdpSettings) =>
+  settings.width ? `${rdpCardLabel(server)} · ${rdpSizeLabel(settings)}` : rdpCardLabel(server);
 
 const hexToRgb = (hex: string) => {
   const r = parseInt(hex.slice(1, 3), 16);
@@ -247,10 +256,13 @@ function DesktopApp() {
     // A plain terminal, with no SFTP browser, live info or Docker. Saved with
     // the node by save_server, or from the notice a limited host gets.
     terminalOnly: false,
-    // `ssh`, or `serial` for a COM port or /dev tty (schema 7, desktop only).
-    connectionType: "ssh" as "ssh" | "serial",
+    // `ssh`, `serial` for a COM port or /dev tty (schema 7) or `rdp` for a
+    // remote desktop (schema 8); the last two desktop only.
+    connectionType: "ssh" as "ssh" | "serial" | "rdp",
     // A serial server's port and line settings (PuTTY's 9600 8N1 by default).
     serial: defaultSerial() as SerialSettings,
+    // An RDP server's desktop size (0 x 0: fit the tab) and NLA setting.
+    rdp: defaultRdp() as RdpSettings,
     // True only after the user typed into the password field on this form
     // instance. If still false at save time, the backend uses
     // `preserve_password` to keep the existing DB column. Without this
@@ -641,9 +653,13 @@ function DesktopApp() {
       if (toStart.length === 0) return;
       const newSessions: Session[] = toStart.map((s) => {
         const serial = serialFromServer(s);
-        // A serial server opens its port (SerialView), like openServer.
+        const rdp = rdpFromServer(s);
+        // A serial server opens its port (SerialView), an RDP server its
+        // desktop (RdpView), like openServer.
         return serial
           ? { id: `session-${s.id}`, serverId: s.id, serverName: s.name, kind: 'serial' as const, serial: { port: serial.port, summary: serialSummary(serial) } }
+          : rdp
+          ? { id: `session-${s.id}`, serverId: s.id, serverName: s.name, kind: 'rdp' as const, rdp: { label: rdpLabel(s, rdp), fit: rdp.width === 0, monitors: rdp.monitors } }
           : { id: `session-${s.id}`, serverId: s.id, serverName: s.name, mirrors: s.mirrors };
       });
       setSessions((prev: any[]) => {
@@ -679,7 +695,10 @@ function DesktopApp() {
     if (!sessionCloseNeedsConfirm(terms, sessionStatuses[s.id], appSettings.warnOnCloseActiveSession)) return true;
     const ok = await confirm({
       title: "Close this session?",
-      message: s.kind === 'local' ? "The shell will be closed." : s.kind === 'serial' ? "The serial port will be closed." : "The SSH connection will be dropped.",
+      message: s.kind === 'local' ? "The shell will be closed."
+        : s.kind === 'serial' ? "The serial port will be closed."
+        : s.kind === 'rdp' ? "The remote desktop will be disconnected. The session stays signed in on the server."
+        : "The SSH connection will be dropped.",
       okLabel: "Close",
       destructive: true,
     });
@@ -876,11 +895,24 @@ function DesktopApp() {
     setErrorToast(null);
   };
 
-  const openServer = (server: any) => {
+  // `rdpPassword`: a password typed in Quick connect for an RDP server, used
+  // by its first connect only and never saved.
+  const openServer = (server: any, rdpPassword?: string) => {
     const sessionId = `session-${server.id}`;
     const existing = sessions.find(s => s.id === sessionId);
     const serial = serialFromServer(server);
-    if (!existing && serial) {
+    const rdp = rdpFromServer(server);
+    if (!existing && rdp) {
+      // An RDP server opens its desktop (RdpView); Rust reads the address,
+      // login and settings from the vault by id.
+      setSessions([...sessions, {
+        id: sessionId,
+        serverId: server.id,
+        serverName: server.name,
+        kind: 'rdp',
+        rdp: { label: rdpLabel(server, rdp), password: rdpPassword || undefined, fit: rdp.width === 0, monitors: rdp.monitors },
+      }]);
+    } else if (!existing && serial) {
       // A serial server opens its port (SerialView); Rust reads the port
       // and line settings from the vault by id.
       setSessions([...sessions, {
@@ -963,6 +995,41 @@ function DesktopApp() {
     openServer({ id: saved.id, name, connection_type: "serial", serial: settings });
   };
 
+  // Quick connect to an RDP server: like a serial port, it is connected to as
+  // a saved server only (Rust reads the login from the vault), so the node is
+  // saved first, at the root, with its own user name and password. One
+  // already there for the same address, port and user is reused as it is, as
+  // SSH's Quick connect does: the password typed here serves this connection
+  // only and changes nothing saved.
+  const openRdpQuickConnect = async (target: { host: string; port: number; username: string; password: string }) => {
+    const host = target.host.trim();
+    const username = target.username.trim();
+    const known = servers.find((sv: any) => !sv.folder_id && isRdpServer(sv)
+      && sv.host === host && sv.port === target.port && sv.auth_type === "custom_pass" && sv.username === username);
+    if (known) {
+      setIsQuickConnectOpen(false);
+      addLog(`Quick connect → ${known.name}`, "info");
+      openServer(known, target.password);
+      return;
+    }
+    const name = target.port === RDP_PORT ? `${username}@${host}` : `${username}@${host}:${target.port}`;
+    const request = {
+      id: null, name, host, port: target.port, username, password: target.password || null,
+      preservePassword: false, credentialId: null, folderId: null, proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [],
+      authType: "custom_pass", keyId: null, autostart: false, mirrors: [], color: null,
+      notes: "", runOnConnect: "", jumpHostId: null, legacyAlgorithms: false, terminalOnly: false,
+      connectionType: "rdp", rdp: defaultRdp(),
+    };
+    const saved = await invoke<{ id: number; persistError: string | null }>("save_server", { request });
+    if (saved.persistError) {
+      reportError("Saved for this session, but the profile file could not be written (the next change tries again)", saved.persistError);
+    }
+    refreshServers();
+    setIsQuickConnectOpen(false);
+    addLog(`Quick connect → ${name}`, "info");
+    openServer({ id: saved.id, name, host, port: target.port, connection_type: "rdp", rdp: request.rdp });
+  };
+
   // Local (non-SSH) shell tab. Modeled directly on openQuickConnect above —
   // same serverId=0 sentinel, same synthetic-id/setSessions/setActiveView
   // shape — minus anything SSH-specific (no auth, nothing to persist as a
@@ -1000,7 +1067,7 @@ function DesktopApp() {
       id: server.id,
       name: server.name || "",
       host: server.host || "",
-      port: server.port || 22,
+      port: server.port || (isRdpServer(server) ? RDP_PORT : 22),
       username: server.username || "",
       password: revealedPassword,
       authType: server.auth_type || (server.credential_id ? "vault" : "custom_pass"),
@@ -1025,8 +1092,9 @@ function DesktopApp() {
       jumpHostId: server.jump_host_id?.toString() || "",
       legacyAlgorithms: !!server.legacy_algorithms,
       terminalOnly: !!server.terminal_only,
-      connectionType: isSerialServer(server) ? "serial" : "ssh",
+      connectionType: isSerialServer(server) ? "serial" : isRdpServer(server) ? "rdp" : "ssh",
       serial: serialFromServer(server) ?? defaultSerial(),
+      rdp: rdpFromServer(server) ?? defaultRdp(),
       // Starts clean — only flips true if the user types into the password
       // field. Save handler reads this to decide between `preserve_password`
       // and a real overwrite.
@@ -1599,9 +1667,13 @@ function DesktopApp() {
             <button
               className="w-full text-left px-3 py-1.5 hover:bg-white/10 text-zinc-200"
               onClick={() => {
-                // A serial tab closes its port and stays (Reconnect opens it again).
-                if (sessions.find(s => s.id === targetId)?.kind === 'serial') {
+                // A serial tab closes its port and stays (Reconnect opens it
+                // again); an RDP tab disconnects its desktop and stays.
+                const kind = sessions.find(s => s.id === targetId)?.kind;
+                if (kind === 'serial') {
                   invoke("close_terminal", { terminalId: `serial-term-${targetId}` }).catch(console.error);
+                } else if (kind === 'rdp') {
+                  invoke("rdp_disconnect", { sessionId: targetId }).catch(console.error);
                 } else {
                   invoke("disconnect_session", { sessionId: targetId }).catch(console.error);
                 }
@@ -2152,6 +2224,14 @@ function DesktopApp() {
                             ) : sess.kind === 'serial' ? (
                               <SerialView
                                 session={sess}
+                                onClose={getCloseHandler(sess.id)}
+                                onStatusChange={handleSessionStatus}
+                                onTerminalsChange={handleTerminalsChange}
+                              />
+                            ) : sess.kind === 'rdp' ? (
+                              <RdpView
+                                session={sess}
+                                shown={isVisible}
                                 onClose={getCloseHandler(sess.id)}
                                 onStatusChange={handleSessionStatus}
                                 onTerminalsChange={handleTerminalsChange}
@@ -2754,6 +2834,50 @@ function DesktopApp() {
               }
               return;
             }
+            // An RDP server (schema 8): name, folder, colour, notes,
+            // autostart, address, port, login (a saved login with a password,
+            // or its own user name and password) and its display settings;
+            // Rust clears the rest of SSH whatever is sent.
+            if (newNode.connectionType === "rdp") {
+              const isPort = (p: number) => Number.isInteger(p) && p >= 1 && p <= 65535;
+              const problem = !newNode.name.trim() || !newNode.host.trim() ? "Name and Host are required."
+                : !isPort(newNode.port) ? "Port must be between 1 and 65535."
+                : newNode.authType === "vault" && !newNode.credentialId ? "Please pick a saved login."
+                : newNode.authType === "custom_pass" && !newNode.username?.trim() ? "Username is required."
+                : newNode.authType === "custom_key" ? "RDP needs a user name and a password, not an SSH key."
+                : rdpProblem(newNode.rdp);
+              if (problem) {
+                setFormError(problem);
+                addLog(problem, "error");
+                return;
+              }
+              try {
+                const request = {
+                  id: newNode.id, name: newNode.name, host: newNode.host.trim(), port: newNode.port,
+                  username: newNode.authType === "custom_pass" ? newNode.username.trim() : null,
+                  password: newNode.authType === "custom_pass" ? (newNode.password || null) : null,
+                  preservePassword: !!newNode.id && !newNode.password_dirty,
+                  credentialId: newNode.authType === "vault" && newNode.credentialId ? parseInt(newNode.credentialId) : null,
+                  folderId: newNode.folderId ? parseInt(newNode.folderId) : null,
+                  proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [], authType: newNode.authType, keyId: null,
+                  autostart: !!newNode.autostart, mirrors: [], color: newNode.color ?? null, notes: newNode.notes || "",
+                  runOnConnect: "", jumpHostId: newNode.jumpHostId ? parseInt(newNode.jumpHostId) : null, legacyAlgorithms: false, terminalOnly: false,
+                  connectionType: "rdp",
+                  rdp: newNode.rdp,
+                };
+                const saved = await invoke<{ id: number; persistError: string | null }>("save_server", { request });
+                closeNodePanel();
+                refreshServers();
+                if (saved.persistError) {
+                  reportError("Saved for this session, but the profile file could not be written (the next change tries again)", saved.persistError);
+                }
+                addLog(`Node ${newNode.id ? 'updated' : 'added'} successfully.`, "success");
+              } catch (e) {
+                setFormError(`Failed to save: ${e}`);
+                addLog(`SAVE_ERROR: ${e}`, "error");
+              }
+              return;
+            }
             if (!newNode.name || !newNode.host) {
               setFormError("Name and Host are required.");
               addLog("Name and Host are required.", "error");
@@ -2880,6 +3004,7 @@ function DesktopApp() {
           onClose={() => setIsQuickConnectOpen(false)}
           onConnect={openQuickConnect}
           onSerialConnect={openSerialQuickConnect}
+          onRdpConnect={openRdpQuickConnect}
         />
       )}
 

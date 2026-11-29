@@ -1,5 +1,6 @@
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import RdpMonitorView from "./components/RdpMonitorView";
 import ErrorBoundary from "./components/ErrorBoundary";
 import "./App.css";
 
@@ -72,8 +73,13 @@ if (window.visualViewport) {
 window.addEventListener("resize", syncVvHeight);
 window.addEventListener("orientationchange", syncVvHeight);
 
+// An RDP session's other monitor (a window rdp_open_monitors opened, which
+// says so in a script run before this page): that monitor only, never the
+// app, whose start-up would lock the profile.
+const rdpMonitor = (window as unknown as { __SOLANUM_RDP_MONITOR__?: { session: string; monitor: number } }).__SOLANUM_RDP_MONITOR__;
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <ErrorBoundary>
-    <App />
+    {rdpMonitor ? <RdpMonitorView sessionId={rdpMonitor.session} monitor={rdpMonitor.monitor} /> : <App />}
   </ErrorBoundary>,
 );

@@ -7,7 +7,7 @@ import {
 } from "lucide-react";
 import Sparkline from "./Sparkline";
 import { useConfirm } from "../ui/confirm";
-import { isSerialServer } from "../util/serialSettings";
+import { isNotSsh } from "../util/rdpSettings";
 
 // ---------- shared types ------------------------------------------------------
 
@@ -401,7 +401,7 @@ const MonitoringPanel = ({ servers, addLog }: Props) => {
 
   const availableToAdd = useMemo(
     // A serial port has no SSH connection to watch (Rust refuses it too).
-    () => servers.filter((s: any) => !isSerialServer(s) && !rows.some((r) => r.node_id === s.id)),
+    () => servers.filter((s: any) => !isNotSsh(s) && !rows.some((r) => r.node_id === s.id)),
     [servers, rows]
   );
   const anyRunning = rows.some((r) => !r.paused && !r.auth_failed);
