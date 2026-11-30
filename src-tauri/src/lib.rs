@@ -697,8 +697,9 @@ fn sweep_stale_temp_files(vault_path: &std::path::Path) {
 /// `rdp_*` columns), upgraded from 7 by `SCHEMA_7_TO_8`; 9 adds RDP's
 /// clipboard, performance and scale settings (`SCHEMA_8_TO_9`); 10 adds RDP's
 /// files in the clipboard, sound and shared folder (`SCHEMA_9_TO_10`); 11
-/// adds RDP's number of monitors (`SCHEMA_10_TO_11`).
-const SCHEMA_VERSION: i64 = 11;
+/// adds RDP's number of monitors (`SCHEMA_10_TO_11`), all four in 1.1.0; 12
+/// adds RDP's keyboard layout (`SCHEMA_11_TO_12`).
+const SCHEMA_VERSION: i64 = 12;
 
 /// The oldest schema `migrate_vault` upgrades: the one 1.0.0 shipped.
 const FIRST_MIGRATED_SCHEMA: i64 = 6;
@@ -746,6 +747,11 @@ const SCHEMA_9_TO_10: &str = "ALTER TABLE servers ADD COLUMN rdp_files INTEGER N
 /// `save_server` validates (`rdp::RdpSettings`).
 const SCHEMA_10_TO_11: &str = "ALTER TABLE servers ADD COLUMN rdp_monitors INTEGER NOT NULL DEFAULT 1;";
 
+/// Schema 11 (1.1.0, 1.1.1) to 12: an RDP server's keyboard layout (0: the
+/// server's own, what every server had; or a Windows keyboard layout ID). No
+/// CHECK constraint: `save_server` validates (`rdp::KEYBOARD_LAYOUTS`).
+const SCHEMA_11_TO_12: &str = "ALTER TABLE servers ADD COLUMN rdp_keyboard_layout INTEGER NOT NULL DEFAULT 0;";
+
 /// The in-memory database that holds a decrypted vault. EVERY vault connection
 /// must come from here.
 ///
@@ -788,7 +794,7 @@ fn open_vault_memory_db() -> Result<Connection, String> {
 /// `rdp`; a serial server keeps its port and line settings in the `serial_*`
 /// columns (`serial.rs`), an RDP server its desktop size and NLA setting in
 /// the `rdp_*` ones (`rdp.rs`), in the same order and with the same defaults
-/// as `SCHEMA_6_TO_7` to `SCHEMA_10_TO_11` add them.
+/// as `SCHEMA_6_TO_7` to `SCHEMA_11_TO_12` add them.
 ///
 /// References and what deleting the referenced row does (schema 4 and 5):
 /// - `folders.parent_id`, `servers.folder_id`: CASCADE — a folder takes its
@@ -812,7 +818,7 @@ fn create_vault_schema(conn: &Connection) -> Result<(), String> {
         "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, color TEXT, pinned_at INTEGER);
          CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT);
          CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL);
-         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none', rdp_width INTEGER NOT NULL DEFAULT 0, rdp_height INTEGER NOT NULL DEFAULT 0, rdp_nla INTEGER NOT NULL DEFAULT 1, rdp_clipboard INTEGER NOT NULL DEFAULT 1, rdp_performance TEXT NOT NULL DEFAULT 'balanced', rdp_hidpi INTEGER NOT NULL DEFAULT 1, rdp_files INTEGER NOT NULL DEFAULT 1, rdp_sound INTEGER NOT NULL DEFAULT 1, rdp_drive TEXT NOT NULL DEFAULT '', rdp_drive_writable INTEGER NOT NULL DEFAULT 0, rdp_monitors INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none', rdp_width INTEGER NOT NULL DEFAULT 0, rdp_height INTEGER NOT NULL DEFAULT 0, rdp_nla INTEGER NOT NULL DEFAULT 1, rdp_clipboard INTEGER NOT NULL DEFAULT 1, rdp_performance TEXT NOT NULL DEFAULT 'balanced', rdp_hidpi INTEGER NOT NULL DEFAULT 1, rdp_files INTEGER NOT NULL DEFAULT 1, rdp_sound INTEGER NOT NULL DEFAULT 1, rdp_drive TEXT NOT NULL DEFAULT '', rdp_drive_writable INTEGER NOT NULL DEFAULT 0, rdp_monitors INTEGER NOT NULL DEFAULT 1, rdp_keyboard_layout INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT);
          CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT);
          CREATE TABLE snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_text TEXT NOT NULL UNIQUE, expansion_text TEXT NOT NULL);
@@ -865,6 +871,7 @@ fn migrate_vault(conn: &Connection) -> Result<(), String> {
             8 => SCHEMA_8_TO_9,
             9 => SCHEMA_9_TO_10,
             10 => SCHEMA_10_TO_11,
+            11 => SCHEMA_11_TO_12,
             _ => return Err(format!("[DATABASE] MIGRATION_FAILED: no upgrade from schema v{from}.")),
         };
         tx.execute_batch(step).map_err(|e| failed(from, e))?;
@@ -1106,12 +1113,26 @@ mod vault_schema_tests {
         assert!(err.contains("SCHEMA_AHEAD_OF_BINARY"), "{err}");
     }
 
+    /// A vault with schema 11 (1.1.0, 1.1.1): a new vault without the column
+    /// schema 12 added, with an RDP server of two monitors in it.
+    fn schema11_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_monitors, rdp_sound) VALUES ('xrdp', 'mint', 3389, 'custom_pass', 'u', 'p', 'rdp', 2, 0);
+             UPDATE schema_meta SET value='11' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
     /// A vault with schema 10 (RDP phase 3, never released): a new vault
-    /// without the column schema 11 added, with an RDP server in it.
+    /// without the columns schemas 11 and 12 added, with an RDP server in it.
     fn schema10_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             ALTER TABLE servers DROP COLUMN rdp_monitors;
              INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable) VALUES ('desktop', 'win', 3389, 'custom_pass', 'u', 'p', 'rdp', 0, 1, '/srv/share', 1);
              UPDATE schema_meta SET value='10' WHERE key='schema_version';",
         )
@@ -1124,7 +1145,8 @@ mod vault_schema_tests {
     fn schema9_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
              ALTER TABLE servers DROP COLUMN rdp_sound;
@@ -1141,7 +1163,8 @@ mod vault_schema_tests {
     fn schema8_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
              ALTER TABLE servers DROP COLUMN rdp_sound;
@@ -1161,7 +1184,8 @@ mod vault_schema_tests {
     fn schema7_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
              ALTER TABLE servers DROP COLUMN rdp_sound;
@@ -1184,7 +1208,8 @@ mod vault_schema_tests {
     fn schema6_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_monitors;
+            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+             ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
              ALTER TABLE servers DROP COLUMN rdp_sound;
@@ -1337,9 +1362,26 @@ mod vault_schema_tests {
         assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
     }
 
+    /// A schema 11 vault (1.1.0, 1.1.1) is upgraded to 12: an RDP server keeps
+    /// its settings and gets the server's own keyboard layout, as before.
+    #[test]
+    fn a_schema11_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x68u8; 32];
+        let mut old = schema11_vault_conn();
+        assert_eq!(stored_version(&old), 11);
+        let loaded = load_vault(&seal(&mut old, &key, &[13u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        let id: i64 = loaded.query_row("SELECT id FROM servers WHERE name='xrdp'", [], |r| r.get(0)).unwrap();
+        assert_eq!(
+            rdp::settings_of_server(&loaded, id).unwrap(),
+            rdp::RdpSettings { monitors: 2, sound: false, keyboard_layout: 0, ..rdp::RdpSettings::default() }
+        );
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
     #[test]
     fn an_upgraded_vault_has_exactly_the_shape_of_a_new_one() {
-        for upgraded in [schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn(), schema9_vault_conn(), schema10_vault_conn()] {
+        for upgraded in [schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn(), schema9_vault_conn(), schema10_vault_conn(), schema11_vault_conn()] {
             migrate_vault(&upgraded).unwrap();
             assert_eq!(shape(&upgraded), shape(&fresh_vault_conn()));
             assert_eq!(stored_version(&upgraded), SCHEMA_VERSION);
@@ -2838,6 +2880,8 @@ mod fixture_vault_tests {
     const FIXTURE_V10_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema10.solanum");
     /// Schema 11: RDP's number of monitors.
     const FIXTURE_V11_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema11.solanum");
+    /// Schema 12: RDP's keyboard layout.
+    const FIXTURE_V12_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema12.solanum");
     const FIXTURE_PASSWORD: &str = "solanum-fixture-password";
 
     /// Opens a committed fixture through the real unlock path, on a copy (it
@@ -2914,6 +2958,12 @@ mod fixture_vault_tests {
         conn.execute_batch(
             "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_monitors) \
              VALUES (9,'fixture-wall','192.0.2.90',3389,'custom_pass','dave','fixture-password-6',5,'rdp',3);",
+        )
+        .unwrap();
+        // Schema 12: an xrdp server told the French keyboard layout.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_nla,rdp_keyboard_layout) \
+             VALUES (10,'fixture-xrdp','192.0.2.100',3389,'custom_pass','erin','fixture-password-7',6,'rdp',0,1036);",
         )
         .unwrap();
     }
@@ -3051,6 +3101,17 @@ mod fixture_vault_tests {
         assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
         assert_eq!(one("SELECT COUNT(*) FROM servers"), 9);
         assert_eq!(rdp::settings_of_server(&conn, 9).unwrap(), rdp::RdpSettings { monitors: 3, ..rdp::RdpSettings::default() });
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE rdp_keyboard_layout = 0"), 9, "upgraded: schema 12's default");
+    }
+
+    /// The schema 12 file: an RDP server keeps its keyboard layout.
+    #[test]
+    fn the_schema12_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V12_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 10);
+        assert_eq!(rdp::settings_of_server(&conn, 10).unwrap(), rdp::RdpSettings { nla: false, keyboard_layout: 0x040C, ..rdp::RdpSettings::default() });
     }
 }
 
@@ -4327,8 +4388,8 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
     let saved = match s.id {
         None => {
             tx.execute(
-                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors],
+                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout],
             ).map_err(server_write_error)?;
             let new_id = tx.last_insert_rowid();
             // Append to the bottom of its folder's manual order: one past the
@@ -4356,8 +4417,8 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
             // A serial server keeps no password (`v.connection_type`).
             let password_sql = if s.preserve_password && v.connection_type != "serial" && v.auth_type == "custom_pass" { "COALESCE(?5, password)" } else { "?5" };
             tx.execute(
-                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28, rdp_width=?29, rdp_height=?30, rdp_nla=?31, rdp_clipboard=?32, rdp_performance=?33, rdp_hidpi=?34, rdp_files=?35, rdp_sound=?36, rdp_drive=?37, rdp_drive_writable=?38, rdp_monitors=?39 WHERE id=?40"),
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, id],
+                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28, rdp_width=?29, rdp_height=?30, rdp_nla=?31, rdp_clipboard=?32, rdp_performance=?33, rdp_hidpi=?34, rdp_files=?35, rdp_sound=?36, rdp_drive=?37, rdp_drive_writable=?38, rdp_monitors=?39, rdp_keyboard_layout=?40 WHERE id=?41"),
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout, id],
             ).map_err(server_write_error)?;
             // Folder changed → re-append to the bottom of the destination
             // folder's manual order, or the row keeps its stale rank from the
@@ -5110,8 +5171,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
 /// The row behind `clone_server`.
 fn clone_server_row(conn: &Connection, id: i32) -> Result<i64, String> {
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -5175,7 +5236,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -5209,6 +5270,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
                 "drive": row.get::<_, String>(39)?,
                 "driveWritable": row.get::<_, i64>(40)? != 0,
                 "monitors": row.get::<_, i64>(41)?,
+                "keyboardLayout": row.get::<_, i64>(42)?,
             })
         } else {
             serde_json::Value::Null

@@ -229,6 +229,10 @@ Some network devices allow one channel per connection, and the terminal uses it.
 
 Solanum requires Network Level Authentication by default, so your password is checked before the server starts a session, and a server cannot quietly do without it. xrdp does not offer it: edit the server and turn off **Require NLA**. Windows servers offer it; leave it on for them.
 
+### My xrdp desktop types the wrong characters. Why?
+
+Solanum sends the keys you press and lets the server apply its keyboard layout. Windows uses its own; xrdp, unless told one, uses US English. Edit the server and choose your keyboard's layout under **Keyboard layout**.
+
 ### Where are my profiles stored?
 
 Each profile is one encrypted file in your system's app-data folder; your servers, logins and keys are nowhere else. What stays outside it holds no password or key: the window's own settings (per profile: last folders, bookmarks, layout), session logs if you turn them on, and the local copy of a file while you live-edit it.

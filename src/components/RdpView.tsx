@@ -8,6 +8,8 @@ import { EndKind, fitDesktop, parseRdpMessage, toArrayBuffer, toDesktop, type Ce
 import { ALT, CTRL, DELETE, LEFT, RIGHT, TAB, WINDOWS, chord, scancodeOf, type KeyEvent } from "../util/rdpKeys";
 import { reconnectDelay, retriesAfter } from "../util/rdpReconnect";
 import { formatSize } from "../util/formatSize";
+import { enterFullscreen, leaveFullscreen } from "../util/fullscreen";
+import { IS_WINDOWS } from "../util/platform";
 
 // An RDP server's tab (schema 8). Like SerialView, not a branch of
 // SessionView: there is no SSH connection and no terminal. It keeps the same
@@ -99,6 +101,8 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   // ribbon at the top centre, shown when pointed at, holds the controls.
   const [fullscreen, setFullscreen] = useState(false);
   const fullscreenRef = useRef(false);
+  // The window was maximized before full screen (Windows: `enterFullscreen`).
+  const remaximizeRef = useRef(false);
   const [ribbon, setRibbon] = useState(false);
   const ribbonTimer = useRef<number | undefined>(undefined);
   // Pinned, the ribbon stays shown; remembered for every RDP tab.
@@ -588,7 +592,13 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     fullscreenRef.current = on;
     setFullscreen(on);
     try {
-      await getCurrentWindow().setFullscreen(on);
+      if (on) {
+        remaximizeRef.current = await enterFullscreen(getCurrentWindow(), IS_WINDOWS);
+      } else {
+        const remaximize = remaximizeRef.current;
+        remaximizeRef.current = false;
+        await leaveFullscreen(getCurrentWindow(), remaximize);
+      }
     } catch (e) {
       setLog((l) => [...l, { level: "warn", text: `Full screen: ${e}` }]);
     }
@@ -607,7 +617,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     window.clearTimeout(retryTimer.current);
     window.clearTimeout(noticeTimer.current);
     stopAudio();
-    if (fullscreenRef.current) getCurrentWindow().setFullscreen(false).catch(() => {});
+    if (fullscreenRef.current) leaveFullscreen(getCurrentWindow(), remaximizeRef.current).catch(() => {});
   }, []);
 
   const answerCertificate = async (accepted: boolean) => {

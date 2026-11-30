@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultRdp, rdpProblem, isRdpServer, isNotSsh, rdpFromServer, rdpSizeLabel, rdpCardLabel, driveProblem,
-  RDP_PORT, MIN_SIZE, MAX_SIZE, COMMON_SIZES, PERFORMANCES, MAX_DRIVE_PATH,
+  RDP_PORT, MIN_SIZE, MAX_SIZE, COMMON_SIZES, PERFORMANCES, MAX_DRIVE_PATH, KEYBOARD_LAYOUTS,
 } from "./rdpSettings.mjs";
 
 test("a new RDP server fits the tab and requires NLA", () => {
   assert.deepEqual(defaultRdp(), {
     width: 0, height: 0, nla: true, clipboard: true, performance: "balanced", hidpi: true,
-    files: true, sound: true, drive: "", driveWritable: false, monitors: 1,
+    files: true, sound: true, drive: "", driveWritable: false, monitors: 1, keyboardLayout: 0,
   });
   assert.deepEqual(PERFORMANCES.map((p) => p.value), ["quality", "balanced", "speed"]);
   assert.equal(rdpProblem(defaultRdp()), null);
@@ -37,7 +37,7 @@ test("server rows: RDP, not SSH, and settings that fall back to defaults", () =>
   assert.ok(isNotSsh({ connection_type: "rdp" }) && isNotSsh({ connection_type: "serial" }));
   assert.ok(!isNotSsh({ connection_type: "ssh" }) && !isNotSsh({}) && !isNotSsh(undefined));
   assert.equal(rdpFromServer({ connection_type: "ssh", rdp: { width: 1, height: 1, nla: false } }), null);
-  const all = { width: 1920, height: 1080, nla: false, clipboard: false, performance: "speed", hidpi: false, files: false, sound: false, drive: "/srv/share", driveWritable: true, monitors: 3 };
+  const all = { width: 1920, height: 1080, nla: false, clipboard: false, performance: "speed", hidpi: false, files: false, sound: false, drive: "/srv/share", driveWritable: true, monitors: 3, keyboardLayout: 0x040c };
   assert.deepEqual(rdpFromServer({ connection_type: "rdp", rdp: all }), all);
   assert.deepEqual(rdpFromServer({ connection_type: "rdp", rdp: { width: 1920, height: 1080, nla: false } }),
     { ...defaultRdp(), width: 1920, height: 1080, nla: false }, "older rows: the new settings' defaults");
@@ -49,6 +49,17 @@ test("server rows: RDP, not SSH, and settings that fall back to defaults", () =>
   assert.deepEqual(rdpFromServer({ connection_type: "rdp", rdp: null }), defaultRdp());
   assert.deepEqual(rdpFromServer({ connection_type: "rdp", rdp: { width: 1920, height: 0, nla: "yes" } }), defaultRdp());
   assert.deepEqual(rdpFromServer({ connection_type: "rdp", rdp: { width: -3, height: 900 } }), defaultRdp());
+});
+
+test("a keyboard layout is the server's own or one of the list, as Rust says", () => {
+  assert.equal(KEYBOARD_LAYOUTS.length, 21);
+  assert.equal(new Set(KEYBOARD_LAYOUTS.map((k) => k.id)).size, KEYBOARD_LAYOUTS.length, "no layout twice");
+  assert.ok(KEYBOARD_LAYOUTS.every((k) => k.id !== 0 && k.label), "0 is the server's own, not in the list");
+  assert.equal(KEYBOARD_LAYOUTS.find((k) => k.id === 0x040c).label, "French (AZERTY)");
+  for (const k of KEYBOARD_LAYOUTS) assert.equal(rdpProblem({ ...defaultRdp(), keyboardLayout: k.id }), null, k.label);
+  for (const bad of [1, 0x0c0c, -1, 1.5]) assert.match(rdpProblem({ ...defaultRdp(), keyboardLayout: bad }) ?? "", /keyboard layout/, String(bad));
+  assert.equal(rdpFromServer({ connection_type: "rdp", rdp: { keyboardLayout: 0x0c0c } }).keyboardLayout, 0, "one the form cannot show");
+  assert.equal(rdpFromServer({ connection_type: "rdp", rdp: { keyboardLayout: 0x0407 } }).keyboardLayout, 0x0407);
 });
 
 test("a shared folder is a full path of some system, as Rust says", () => {

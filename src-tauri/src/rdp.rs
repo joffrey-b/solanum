@@ -107,6 +107,13 @@ pub(crate) struct RdpSettings {
     /// their own (schema 11; 1 to `MAX_MONITORS`).
     #[serde(default = "one_monitor")]
     pub monitors: u8,
+    /// The keyboard layout the server is told (schema 12): 0, the server's
+    /// own (Windows applies its layout to the keys, which go as scancodes;
+    /// xrdp has no layout 0 and takes US), or a Windows keyboard layout ID
+    /// from `KEYBOARD_LAYOUTS` (Windows loads it for the session, as for
+    /// Microsoft's client; xrdp maps it to the X layout).
+    #[serde(default)]
+    pub keyboard_layout: u32,
 }
 
 fn one_monitor() -> u8 {
@@ -115,6 +122,15 @@ fn one_monitor() -> u8 {
 
 /// The most monitors a server is given.
 pub(crate) const MAX_MONITORS: u8 = 4;
+
+/// The keyboard layouts a server can be told: Windows keyboard layout IDs
+/// that xrdp maps too (its `xrdp_keyboard.ini`, `default_rdp_layouts`). The
+/// form's list (`src/util/rdpSettings.ts`, `KEYBOARD_LAYOUTS`) names the same
+/// ones; a test compares them.
+pub(crate) const KEYBOARD_LAYOUTS: [u32; 21] = [
+    0x0409, 0x0001_0409, 0x0809, 0x040C, 0x0813, 0x100C, 0x0807, 0x0407, 0x0410, 0x040A, 0x080A, 0x0816, 0x0416, 0x0406, 0x040B,
+    0x0414, 0x041D, 0x0415, 0x0419, 0x0411, 0x0412,
+];
 
 fn yes() -> bool {
     true
@@ -134,6 +150,7 @@ impl Default for RdpSettings {
             drive: String::new(),
             drive_writable: false,
             monitors: 1,
+            keyboard_layout: 0,
         }
     }
 }
@@ -185,7 +202,9 @@ impl RdpSettings {
             _ => None,
         };
         let monitors = (!(1..=MAX_MONITORS).contains(&self.monitors)).then(|| format!("A server has 1 to {MAX_MONITORS} monitors."));
-        size.or(monitors).or_else(|| saved_drive_problem(&self.drive))
+        let keyboard = (self.keyboard_layout != 0 && !KEYBOARD_LAYOUTS.contains(&self.keyboard_layout))
+            .then(|| "Choose a keyboard layout from the list, or the server's own.".to_string());
+        size.or(monitors).or(keyboard).or_else(|| saved_drive_problem(&self.drive))
     }
 }
 
@@ -295,12 +314,12 @@ fn row_missing(e: rusqlite::Error) -> String {
 /// A saved RDP server's settings, from the vault. Values a hand-edited vault
 /// could hold out of range are refused here as well as when saving.
 pub(crate) fn settings_of_server(conn: &rusqlite::Connection, id: i64) -> Result<RdpSettings, String> {
-    type Row = (String, i64, i64, i64, i64, String, i64, (i64, i64, String, i64, i64));
-    let (kind, width, height, nla, clipboard, performance, hidpi, (files, sound, drive, drive_writable, monitors)): Row = conn
+    type Row = (String, i64, i64, i64, i64, String, i64, (i64, i64, String, i64, i64, i64));
+    let (kind, width, height, nla, clipboard, performance, hidpi, (files, sound, drive, drive_writable, monitors, keyboard_layout)): Row = conn
         .query_row(
-            "SELECT connection_type, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors FROM servers WHERE id = ?1",
+            "SELECT connection_type, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout FROM servers WHERE id = ?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, (r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, (r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?))),
         )
         .map_err(row_missing)?;
     if kind != "rdp" {
@@ -321,6 +340,7 @@ pub(crate) fn settings_of_server(conn: &rusqlite::Connection, id: i64) -> Result
         drive,
         drive_writable: drive_writable != 0,
         monitors: u8::try_from(monitors).unwrap_or(u8::MAX),
+        keyboard_layout: u32::try_from(keyboard_layout).unwrap_or(u32::MAX),
     };
     match settings.problem() {
         Some(p) => Err(format!("[RDP] BAD_SETTINGS: {p} Edit the server.")),
@@ -1385,9 +1405,10 @@ mod session {
             keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
             keyboard_subtype: 0,
             keyboard_functional_keys_count: 12,
-            // 0: the server's own layout. Keys go as scancodes (the
-            // physical key), and the server applies its layout to them.
-            keyboard_layout: 0,
+            // Keys go as scancodes (the physical key), and the server applies
+            // a layout to them: its own for 0 (xrdp, which has none for 0,
+            // takes US), else the one the server's setting names.
+            keyboard_layout: settings.keyboard_layout,
             connection_type,
             ime_file_name: String::new(),
             bitmap: Some(BitmapConfig {
@@ -2719,6 +2740,8 @@ mod session {
             let best = config(&login, "p", &RdpSettings { performance: Performance::Quality, ..RdpSettings::default() }, Display { width: 800, height: 600, scale: 100 }, &[]).unwrap();
             assert!(best.performance_flags.contains(F::ENABLE_FONT_SMOOTHING) && !best.performance_flags.contains(F::DISABLE_FULLWINDOWDRAG));
             assert_eq!(plain.performance_flags, F::DISABLE_FULLWINDOWDRAG | F::DISABLE_MENUANIMATIONS | F::ENABLE_FONT_SMOOTHING, "balanced: as before");
+            let french = config(&login, "p", &RdpSettings { keyboard_layout: 0x040C, ..RdpSettings::default() }, Display { width: 800, height: 600, scale: 100 }, &[]).unwrap();
+            assert_eq!((plain.keyboard_layout, french.keyboard_layout), (0, 0x040C), "the server's own, or the one chosen");
         }
 
         /// Several monitors: the server is told each one's place, the tab's
@@ -3006,6 +3029,28 @@ mod session {
             assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
             let saved: i64 = db.lock().unwrap().as_ref().unwrap().query_row("SELECT COUNT(*) FROM known_hosts WHERE key_type = 'rdp-tls'", [], |r| r.get(0)).unwrap();
             assert_eq!(saved, 1);
+        }
+
+        /// The keyboard layout reaches xrdp: told German, it loads the German
+        /// X layout, where the server's own (0) gave US (its log says which;
+        /// German, so neither US nor a coincidence can pass for it).
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
+        async fn live_rdp_xrdp_takes_the_keyboard_layout() {
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
+            let Ok(container) = std::env::var("SOLANUM_XRDP_CONTAINER") else { return eprintln!("SOLANUM_XRDP_CONTAINER not set: skipped") };
+            let chosen = |container: &str| {
+                let out = std::process::Command::new("docker")
+                    .args(["exec", container, "sh", "-c", "grep -a 'xrdp_load_keyboard_layout: model' /var/log/xrdp.log | tail -n 1"])
+                    .output()
+                    .unwrap();
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            let (ended, sent) = live(login, RdpSettings { nla: false, keyboard_layout: 0x0407, ..RdpSettings::default() }, new_vault(), true, 3).await;
+            assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            assert!(kinds_of(&sent).contains(&wire::RECTS));
+            let line = chosen(&container);
+            assert!(line.contains("layout [de]"), "xrdp loaded: {line}");
         }
 
         /// With "Require NLA" (the default) xrdp, which has none, is refused
@@ -4099,6 +4144,40 @@ mod tests {
         conn.execute("UPDATE servers SET rdp_width = -5 WHERE id = ?1", [id]).unwrap();
         assert!(settings_of_server(&conn, id).err().unwrap().contains("BAD_SETTINGS"));
         assert!(is_rdp_server(&conn, id) && !is_rdp_server(&conn, 4242));
+    }
+
+    /// The keyboard layout (schema 12): the server's own (0) or one of the
+    /// list, read from the vault and refused otherwise; the form's list names
+    /// the same layouts.
+    #[test]
+    fn a_keyboard_layout_is_the_servers_own_or_one_of_the_list() {
+        assert_eq!(RdpSettings::default().keyboard_layout, 0);
+        for ok in KEYBOARD_LAYOUTS {
+            assert_eq!(RdpSettings { keyboard_layout: ok, ..RdpSettings::default() }.problem(), None, "{ok:#x}");
+        }
+        for bad in [1, 0x0C0C, 0x0001_040C, u32::MAX] {
+            let p = RdpSettings { keyboard_layout: bad, ..RdpSettings::default() }.problem();
+            assert!(p.as_deref().unwrap_or("").contains("keyboard layout"), "{bad:#x}: {p:?}");
+        }
+
+        let conn = vault();
+        let id = rdp_row(&conn, "custom_pass", Some("u"), Some("p"), None);
+        conn.execute("UPDATE servers SET rdp_keyboard_layout = ?1 WHERE id = ?2", rusqlite::params![0x040C, id]).unwrap();
+        assert_eq!(settings_of_server(&conn, id).unwrap(), RdpSettings { keyboard_layout: 0x040C, ..RdpSettings::default() });
+        for bad in [-1i64, 7, 1 << 40] {
+            conn.execute("UPDATE servers SET rdp_keyboard_layout = ?1 WHERE id = ?2", rusqlite::params![bad, id]).unwrap();
+            assert!(settings_of_server(&conn, id).err().unwrap().contains("BAD_SETTINGS"), "{bad}");
+        }
+
+        let form = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../src/util/rdpSettings.ts")).unwrap();
+        let list = &form[form.find("export const KEYBOARD_LAYOUTS").expect("the form's list")..];
+        let list = &list[..list.find("];").unwrap()];
+        let ids: Vec<u32> = list
+            .split("id: 0x")
+            .skip(1)
+            .map(|rest| u32::from_str_radix(&rest[..rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap()], 16).unwrap())
+            .collect();
+        assert_eq!(ids, KEYBOARD_LAYOUTS, "the form offers the layouts Rust accepts, in the same order");
     }
 
     #[test]

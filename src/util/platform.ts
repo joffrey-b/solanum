@@ -9,6 +9,10 @@
 export const IS_ANDROID: boolean =
   typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
 
+// Windows: WebView2's user agent names "Windows NT".
+export const IS_WINDOWS: boolean =
+  typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+
 // True when we're inside a Tauri WebView (desktop or Android). Kept for future
 // use — some UI may want to differentiate a browser preview from packaged app.
 export const IS_TAURI: boolean =

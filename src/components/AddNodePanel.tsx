@@ -6,7 +6,7 @@ import PasswordField from "./PasswordField";
 import { exposureWarning, listensBeyondLoopback } from "../util/tunnelBind";
 import { IS_ANDROID } from "../util/platform";
 import SerialPortFields from "./SerialPortFields";
-import { COMMON_SIZES, MAX_MONITORS, MAX_SIZE, MIN_SIZE, PERFORMANCES, RDP_PORT, isNotSsh } from "../util/rdpSettings";
+import { COMMON_SIZES, KEYBOARD_LAYOUTS, MAX_MONITORS, MAX_SIZE, MIN_SIZE, PERFORMANCES, RDP_PORT, isNotSsh } from "../util/rdpSettings";
 
 // Shape returned by the `parse_ssh_config` backend command. One entry per
 // non-wildcard alias resolved from the user's OpenSSH config.
@@ -554,6 +554,26 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
               <p className="text-[10.5px] text-zinc-500 leading-snug">
                 The server sees real monitors: windows maximise and snap on each. Each one after the first opens in a window of its own, which you can put on another screen and make full screen.
+              </p>
+            </div>
+            {/* The layout the server applies to the keys (sent as physical
+                keys). Windows has its own; xrdp would take US. */}
+            <div className="space-y-1">
+              <div className="flex justify-between items-center gap-3">
+                <label className="text-[11px] font-bold text-zinc-400 shrink-0">Keyboard layout</label>
+                <select
+                  className="flex-1 min-w-0 max-w-[220px] h-9 bg-[#1a1a1e] rounded-lg px-3 text-[12px] text-zinc-300 border border-white/10 outline-none focus:border-primary/50 transition-all shadow-inner"
+                  value={newNode.rdp?.keyboardLayout ?? 0}
+                  onChange={(e) => setNewNode({ ...newNode, rdp: { ...newNode.rdp, keyboardLayout: Number(e.target.value) } })}
+                >
+                  <option value={0} className="bg-[#1a1a1e]">The server's own</option>
+                  {KEYBOARD_LAYOUTS.map((k) => (
+                    <option key={k.id} value={k.id} className="bg-[#1a1a1e]">{k.label}</option>
+                  ))}
+                </select>
+              </div>
+              <p className="text-[10.5px] text-zinc-500 leading-snug">
+                Choose your keyboard's layout if the server types the wrong characters: xrdp otherwise uses US English. Windows uses its own unless you choose one, which it then loads for the session.
               </p>
             </div>
             {/* A folder of this computer the server sees as a drive. Rust

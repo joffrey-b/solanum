@@ -1,4 +1,4 @@
-// RDP servers (schemas 8 to 11): their settings as the window holds them, in the
+// RDP servers (schemas 8 to 12): their settings as the window holds them, in the
 // shape `save_server` takes and `get_servers` returns (rdp::RdpSettings in
 // Rust, camelCase). Rust checks every value again when saving and when
 // connecting; this is for the form to say what is wrong before it sends
@@ -28,10 +28,40 @@ export interface RdpSettings {
   driveWritable: boolean;
   /** Monitors the server sees: the tab, and the others in windows of their own (schema 11). */
   monitors: number;
+  /** The keyboard layout the server is told (schema 12): 0, the server's own,
+   * or a Windows keyboard layout ID from `KEYBOARD_LAYOUTS`. */
+  keyboardLayout: number;
 }
 
 /** The most monitors a server is given (rdp::MAX_MONITORS). */
 export const MAX_MONITORS = 4;
+
+/** The keyboard layouts a server can be told besides its own: Windows
+ * keyboard layout IDs that xrdp maps too. Rust accepts exactly these
+ * (rdp::KEYBOARD_LAYOUTS, in this order: a test compares them). */
+export const KEYBOARD_LAYOUTS: { id: number; label: string }[] = [
+  { id: 0x0409, label: "English (US)" },
+  { id: 0x00010409, label: "English (US, Dvorak)" },
+  { id: 0x0809, label: "English (UK)" },
+  { id: 0x040c, label: "French (AZERTY)" },
+  { id: 0x0813, label: "Belgian (AZERTY)" },
+  { id: 0x100c, label: "Swiss French" },
+  { id: 0x0807, label: "Swiss German" },
+  { id: 0x0407, label: "German" },
+  { id: 0x0410, label: "Italian" },
+  { id: 0x040a, label: "Spanish" },
+  { id: 0x080a, label: "Latin American" },
+  { id: 0x0816, label: "Portuguese" },
+  { id: 0x0416, label: "Portuguese (Brazil, ABNT2)" },
+  { id: 0x0406, label: "Danish" },
+  { id: 0x040b, label: "Finnish" },
+  { id: 0x0414, label: "Norwegian" },
+  { id: 0x041d, label: "Swedish" },
+  { id: 0x0415, label: "Polish" },
+  { id: 0x0419, label: "Russian" },
+  { id: 0x0411, label: "Japanese" },
+  { id: 0x0412, label: "Korean" },
+];
 
 export const PERFORMANCES: { value: Performance; label: string; hint: string }[] = [
   { value: "quality", label: "Best picture", hint: "Wallpaper, animations, window contents while dragging: for a fast network." },
@@ -49,7 +79,7 @@ export const COMMON_SIZES: [number, number][] = [
 ];
 
 export function defaultRdp(): RdpSettings {
-  return { width: 0, height: 0, nla: true, clipboard: true, performance: "balanced", hidpi: true, files: true, sound: true, drive: "", driveWritable: false, monitors: 1 };
+  return { width: 0, height: 0, nla: true, clipboard: true, performance: "balanced", hidpi: true, files: true, sound: true, drive: "", driveWritable: false, monitors: 1, keyboardLayout: 0 };
 }
 
 /** The longest shared folder path saved (rdp::MAX_DRIVE_PATH). */
@@ -71,6 +101,7 @@ export function rdpProblem(s: RdpSettings): string | null {
   if (!PERFORMANCES.some((p) => p.value === s.performance)) return "Choose a performance setting.";
   if (!Number.isInteger(w) || !Number.isInteger(h)) return "The desktop size must be whole numbers.";
   if (!Number.isInteger(s.monitors) || s.monitors < 1 || s.monitors > MAX_MONITORS) return `A server has 1 to ${MAX_MONITORS} monitors.`;
+  if (s.keyboardLayout !== 0 && !KEYBOARD_LAYOUTS.some((k) => k.id === s.keyboardLayout)) return "Choose a keyboard layout from the list, or the server's own.";
   const drive = driveProblem(s.drive ?? "");
   if (drive) return drive;
   if (w === 0 && h === 0) return null;
@@ -113,6 +144,7 @@ export function rdpFromServer(server: { connection_type?: string; rdp?: Partial<
     drive: typeof s.drive === "string" ? s.drive : d.drive,
     driveWritable: typeof s.driveWritable === "boolean" ? s.driveWritable : d.driveWritable,
     monitors: typeof s.monitors === "number" && Number.isInteger(s.monitors) && s.monitors >= 1 && s.monitors <= MAX_MONITORS ? s.monitors : d.monitors,
+    keyboardLayout: KEYBOARD_LAYOUTS.some((k) => k.id === s.keyboardLayout) ? (s.keyboardLayout as number) : d.keyboardLayout,
   };
 }
 
