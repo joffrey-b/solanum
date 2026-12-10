@@ -27,6 +27,8 @@ mkdir -p "$work/keys" "$work/out" "$work/image"
   ssh-keygen -q -t rsa -b 3072 -N '' -C t-rsa -f rsa
   ssh-keygen -q -t rsa -b 3072 -N '' -m PEM -C t-rsapem -f rsa_pem
   ssh-keygen -q -t ecdsa -b 256 -N '' -C t-ec -f ecdsa
+  ssh-keygen -q -t ecdsa -b 384 -N '' -C t-ec384 -f ecdsa_384
+  ssh-keygen -q -t ecdsa -b 521 -N '' -C t-ec521 -f ecdsa_521
   ssh-keygen -q -t ecdsa -b 256 -N '' -m PEM -C t-ecpem -f ecdsa_pem
 )
 # PuTTY .ppk fixtures: bundled test vectors from the `ssh-key` crate itself

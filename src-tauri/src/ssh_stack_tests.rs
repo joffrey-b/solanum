@@ -440,6 +440,8 @@ async fn live_every_supported_private_key_format_authenticates() {
         ("rsa", None),
         ("rsa_pem", None),
         ("ecdsa", None),
+        ("ecdsa_384", None),
+        ("ecdsa_521", None),
         // PuTTY .ppk fixtures bundled in the `ssh-key` crate's own test suite
         // (real puttygen output, not something we generate). "123" is that
         // crate's documented fixture passphrase, not a Solanum convention.
