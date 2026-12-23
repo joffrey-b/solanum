@@ -19,6 +19,8 @@ type RawSftpEntry = {
 type RawSftpList = {
   current_path: string;
   entries: RawSftpEntry[];
+  // Why the server's listing was cut (Rust's limits, A-002), or null.
+  truncated: string | null;
 };
 
 export function createRemoteProvider(sessionId: string): RemoteFileProvider {
@@ -47,7 +49,7 @@ export function createRemoteProvider(sessionId: string): RemoteFileProvider {
         gid: r.gid,
         modified: r.modified,
       }));
-      return { currentPath: raw.current_path, entries };
+      return { currentPath: raw.current_path, entries, truncated: raw.truncated ?? undefined };
     },
 
     joinPath(dir: string, name: string) {

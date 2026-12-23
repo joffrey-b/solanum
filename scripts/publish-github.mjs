@@ -9,8 +9,8 @@
 //                        GitHub's `main` (force push): only while the
 //                        repository is private and has no tag
 //     --exclude <path>   leave another file or folder out of the published tree
-//                        (may be given more than once); CLAUDE.md and audit/
-//                        are always left out (DEFAULT_EXCLUDE)
+//                        (may be given more than once); CLAUDE.md, audit/ and
+//                        .claude/ are always left out (DEFAULT_EXCLUDE)
 //     --co-author <who>  add a Co-Authored-By line ("Name <address>")
 //     --url <url>        another repository (tests); default the public one
 //     --dry-run          build and check the commit, push nothing
@@ -22,11 +22,11 @@
 // `origin/main` (the tree CI tested), the tree's version is <version>, and the
 // tree (binary files included) holds neither this repository's configured
 // e-mail address (in any case) nor a home or profile path of a user of this
-// machine or any Windows profile path. The new commit's parent is GitHub's
-// current `main`, fetched by URL (no remote is added), so GitHub's history is
-// one commit per release and nobody's clone breaks; a `main` there that this
-// script did not make (an edit on GitHub) is refused, not overwritten: bring
-// that change into GitLab first.
+// machine or any Windows profile path, and no Claude Code file at any depth.
+// The new commit's parent is GitHub's current `main`, fetched by URL (no remote
+// is added), so GitHub's history is one commit per release and nobody's clone
+// breaks; a `main` there that this script did not make (an edit on GitHub) is
+// refused, not overwritten: bring that change into GitLab first.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -34,9 +34,14 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const PUBLIC_URL = "https://github.com/joffrey-b/solanum.git";
-/** What stays on the private GitLab only (owner, 2026-11-12): the instructions
- * file, which describes the build machines, and the audit records. */
-export const DEFAULT_EXCLUDE = ["CLAUDE.md", "audit"];
+/** What stays on the private GitLab only: the instructions file, which
+ * describes the build machines, and the audit records (owner, 2026-11-12), and
+ * Claude Code's reviewer agents (owner, 2026-12-22). */
+export const DEFAULT_EXCLUDE = ["CLAUDE.md", "audit", ".claude"];
+/** Claude Code's files, refused wherever they are in the published tree:
+ * DEFAULT_EXCLUDE leaves out only the top-level ones, and ignore rules are no
+ * guarantee (a forced add, another machine without them). */
+const CLAUDE_FILES = /^(\.claude|CLAUDE(\.local)?\.md|\.mcp\.json)$/i;
 const NAME = "joffrey-b";
 
 function git(args, opts = {}) {
@@ -102,6 +107,10 @@ export function treeProblems(repo, tree, personalEmail, localUser = userInfo().u
     .map((m) => m.replace(/^.*Users(\\{1,2}|\/)/i, ""))
     .filter((name) => name.length > 2 && !PLACEHOLDERS.has(name.toLowerCase()));
   if (profiles.length > 0) problems.push(`${profiles.length} published Windows profile path(s) name a user`);
+  const claude = git(["ls-tree", "-r", "-z", "--name-only", tree], { cwd: repo })
+    .split("\0")
+    .filter((path) => path.split("/").some((part) => CLAUDE_FILES.test(part)));
+  if (claude.length > 0) problems.push(`${claude.length} published path(s) are Claude Code's files (.claude/, CLAUDE.md, CLAUDE.local.md, .mcp.json)`);
   if (localUser && localUser.length >= 2) {
     const user = escapeRegExp(localUser);
     const homes = count(`(/home/|/Users/|\\\\Users\\\\)${user}([/\\\\]|$)`, { ignoreCase: true });

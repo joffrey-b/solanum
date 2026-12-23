@@ -1,15 +1,19 @@
 // src-tauri/Cargo.toml's rust-version is the oldest Rust the tree builds
-// with (D-008): no lower than any locked crate's own rust-version, which
-// Cargo enforces by refusing an older compiler, and the same in the build
-// documents. It reads the lockfile's crates through `cargo metadata
-// --offline`, so it is skipped where cargo or the downloaded crates are
-// missing (GitLab's runners have both).
+// with (D-008): no lower than the rust-version of any locked crate compiled
+// for a target that ships (Cargo enforces a crate's only where it is built),
+// and the same in the build documents. It reads those crates through `cargo
+// metadata --offline` with the licence list's targets (scripts/ship-targets.mjs),
+// so it needs cargo and their downloaded crates. Where they are missing (the
+// frontend jobs) it is skipped; the `licenses` jobs, which download them
+// first, run it with REQUIRE_CARGO_METADATA=1, which makes a missing
+// cargo or crate a failure instead (A-005).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { filterPlatformArgs } from "../../scripts/ship-targets.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const MANIFEST = join(ROOT, "src-tauri", "Cargo.toml");
@@ -41,12 +45,14 @@ test("the build documents name the same Rust", () => {
 });
 
 test("rust-version is no lower than any locked crate's", (t) => {
-  const r = spawnSync("cargo", ["metadata", "--format-version", "1", "--locked", "--offline", "--manifest-path", MANIFEST], {
+  const r = spawnSync("cargo", ["metadata", "--format-version", "1", "--locked", "--offline", ...filterPlatformArgs(), "--manifest-path", MANIFEST], {
     encoding: "utf8",
     maxBuffer: 512 << 20,
   });
   if (r.error || r.status !== 0) {
-    t.skip(`cargo metadata --offline did not run here (${r.error?.code ?? (r.stderr || "").trim().split("\n").pop()})`);
+    const why = `cargo metadata --offline did not run here (${r.error?.code ?? (r.stderr || "").trim().split("\n").pop()})`;
+    assert.ok(process.env.REQUIRE_CARGO_METADATA !== "1", `${why}, and REQUIRE_CARGO_METADATA=1 asks for it`);
+    t.skip(why);
     return;
   }
   // Registry crates, and the copies Solanum patches (src-tauri/vendor).

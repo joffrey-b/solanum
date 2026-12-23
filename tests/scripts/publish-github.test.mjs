@@ -110,12 +110,31 @@ test("a tree with the configured address or a profile path is not published", ()
   }
 });
 
+test("Claude Code's files are refused wherever they are; the top-level ones are left out", () => {
+  const s = sandbox();
+  try {
+    s.commit({ "package.json": '{"version":"1.0.0"}\n', "CLAUDE.md": "rules\n", ".claude/agents/a.md": "a\n", ".claudeignore": "x\n", "src/claude.md.txt": "y\n" }, "work");
+    s.run(["1.0.0", "--email", NOREPLY, "--dry-run"]);
+  } finally {
+    s.done();
+  }
+  for (const path of ["src-tauri/.claude/settings.json", "docs/CLAUDE.md", "CLAUDE.local.md", "tools/.mcp.json", "a/.Claude/b"]) {
+    const t = sandbox();
+    try {
+      t.commit({ "package.json": '{"version":"1.0.0"}\n', [path]: "private\n" }, "oops");
+      assert.throws(() => t.run(["1.0.0", "--email", NOREPLY, "--dry-run"]), /Claude Code's files/, path);
+    } finally {
+      t.done();
+    }
+  }
+});
+
 test("--exclude leaves files out, and --replace makes the first commit again", () => {
   const s = sandbox();
   try {
-    s.commit({ "package.json": '{"version":"1.0.0"}\n', "keep.txt": "k\n", "private/notes.md": "n\n", "CLAUDE.md": "rules\n", "audit/REPORT.md": "r\n" }, "work");
+    s.commit({ "package.json": '{"version":"1.0.0"}\n', "keep.txt": "k\n", "private/notes.md": "n\n", "CLAUDE.md": "rules\n", "audit/REPORT.md": "r\n", ".claude/agents/code-reviewer.md": "a\n" }, "work");
     const first = s.run(["1.0.0", "--email", NOREPLY, "--exclude", "private"]);
-    assert.equal(s.git(s.hub, "ls-tree", "-r", "--name-only", "main"), "keep.txt\npackage.json", "CLAUDE.md and audit/ stay on GitLab");
+    assert.equal(s.git(s.hub, "ls-tree", "-r", "--name-only", "main"), "keep.txt\npackage.json", "CLAUDE.md, audit/ and .claude/ stay on GitLab");
     s.commit({ "keep.txt": "k2\n" }, "a fix found on GitHub");
     const again = s.run(["1.0.0", "--email", NOREPLY, "--exclude", "private", "--replace"]);
     assert.notEqual(again, first);

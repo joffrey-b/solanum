@@ -1,7 +1,8 @@
 # Throwaway sshd servers for the live SSH tests (src-tauri/src/ssh_stack_tests.rs).
 # Never publish or reuse this image: it has a known password and generated-at-build host keys.
 FROM debian:bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server tcsh fish && rm -rf /var/lib/apt/lists/*
+# iproute2: `tc`, which the SFTP throughput test uses to add a delay (it needs NET_ADMIN).
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server tcsh fish iproute2 && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -s /bin/bash tester && echo 'tester:pw' | chpasswd
 # Login shells that are not POSIX sh, for the remote-script tests (remote_exec.rs).
 RUN useradd -m -s /usr/bin/tcsh cshuser && echo 'cshuser:pw' | chpasswd && \

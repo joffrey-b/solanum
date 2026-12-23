@@ -20,6 +20,9 @@ export interface FileEntry {
 export interface ListResult {
   currentPath: string;
   entries: FileEntry[];
+  /** Why only part of the folder came (a server listing past Rust's limits:
+   * A-002); absent for a whole folder. */
+  truncated?: string;
 }
 
 export interface FileProvider {

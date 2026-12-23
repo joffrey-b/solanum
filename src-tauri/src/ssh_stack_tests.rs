@@ -127,6 +127,98 @@ async fn negotiated_kex(offered: Vec<russh::kex::Name>, legacy: bool) -> Result<
     kex.ok_or_else(|| "no key exchange finished".to_string())
 }
 
+/// A host key of `testdata/ssh-host-keys` (binary OpenSSH format).
+fn test_host_key(name: &str) -> russh::keys::PrivateKey {
+    let bytes = std::fs::read(format!("{}/testdata/ssh-host-keys/{name}.bin", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    russh::keys::PrivateKey::from_bytes(&bytes).unwrap()
+}
+
+/// The cipher, MAC and host-key algorithm a connection to `script`'s
+/// server settles on, or why it failed.
+async fn negotiated(script: crate::ssh_test_server::Script, keys: Vec<russh::keys::PrivateKey>, legacy: bool) -> Result<(String, String, String), String> {
+    use crate::ssh_test_server::{serve, TestClient};
+    let served = serve(script, keys);
+    let (handler, _offered) = TestClient::new();
+    let negotiated = Arc::clone(&handler.negotiated);
+    let config = build_ssh_client_config(&AlgorithmPolicy { legacy, ..AlgorithmPolicy::default() });
+    client::connect_stream(Arc::new(config), served.stream, handler).await.map_err(|e| e.to_string())?;
+    let names = negotiated.lock().unwrap().clone();
+    names.ok_or_else(|| "no key exchange finished".to_string())
+}
+
+/// Every cipher Solanum offers works on its own (russh 0.67 builds only
+/// what its features name: one missing would fail here).
+#[tokio::test]
+async fn each_cipher_is_negotiated_on_its_own() {
+    use crate::ssh_test_server::{ed25519_key, Script};
+    use russh::cipher::{AES_128_CTR, AES_192_CTR, AES_256_CTR, AES_256_GCM, CHACHA20_POLY1305};
+    for cipher in [CHACHA20_POLY1305, AES_256_GCM, AES_256_CTR, AES_192_CTR, AES_128_CTR] {
+        let got = negotiated(Script { ciphers: Some(vec![cipher]), ..Script::default() }, vec![ed25519_key(1)], false).await;
+        assert_eq!(got.map(|n| n.0).as_deref(), Ok(cipher.as_ref()));
+    }
+}
+
+/// Every MAC works on its own, with AES-CTR, a cipher that uses one (with
+/// chacha20-poly1305 or AES-GCM a MAC is named but unused, and the handshake
+/// succeeds without one in common), and the SHA-1 MACs only with the legacy
+/// setting.
+#[tokio::test]
+async fn each_mac_is_negotiated_and_sha1_only_with_the_legacy_setting() {
+    use crate::ssh_test_server::{ed25519_key, Script};
+    use russh::mac::{HMAC_SHA1, HMAC_SHA1_ETM, HMAC_SHA256, HMAC_SHA256_ETM, HMAC_SHA512, HMAC_SHA512_ETM};
+    let script = |mac| Script { ciphers: Some(vec![russh::cipher::AES_256_CTR]), macs: Some(vec![mac]), ..Script::default() };
+    for mac in [HMAC_SHA512_ETM, HMAC_SHA256_ETM, HMAC_SHA512, HMAC_SHA256] {
+        let got = negotiated(script(mac), vec![ed25519_key(1)], false).await;
+        assert_eq!(got.map(|n| (n.0, n.1)), Ok(("aes256-ctr".to_string(), mac.as_ref().to_string())));
+    }
+    for mac in [HMAC_SHA1_ETM, HMAC_SHA1] {
+        let got = negotiated(script(mac), vec![ed25519_key(1)], true).await;
+        assert_eq!(got.map(|n| n.1).as_deref(), Ok(mac.as_ref()), "with the legacy setting");
+        assert!(negotiated(script(mac), vec![ed25519_key(1)], false).await.is_err(), "{} without the legacy setting", mac.as_ref());
+    }
+}
+
+/// Every host-key type works: Ed25519, ECDSA on the three curves, RSA with
+/// SHA-512 and SHA-256, and SHA-1 `ssh-rsa` only with the legacy setting.
+#[tokio::test]
+async fn each_host_key_type_is_negotiated() {
+    use crate::ssh_test_server::{ed25519_key, Script};
+    use russh::keys::{Algorithm, HashAlg};
+    assert_eq!(negotiated(Script::default(), vec![ed25519_key(1)], false).await.map(|n| n.2).as_deref(), Ok("ssh-ed25519"));
+    for (file, alg) in [("ecdsa-p256", "ecdsa-sha2-nistp256"), ("ecdsa-p384", "ecdsa-sha2-nistp384"), ("ecdsa-p521", "ecdsa-sha2-nistp521")] {
+        assert_eq!(negotiated(Script::default(), vec![test_host_key(file)], false).await.map(|n| n.2).as_deref(), Ok(alg), "{file}");
+    }
+    let rsa = |hash| Script { host_key_algs: Some(vec![Algorithm::Rsa { hash }]), ..Script::default() };
+    for (hash, alg) in [(Some(HashAlg::Sha512), "rsa-sha2-512"), (Some(HashAlg::Sha256), "rsa-sha2-256")] {
+        assert_eq!(negotiated(rsa(hash), vec![test_host_key("rsa-2048")], false).await.map(|n| n.2).as_deref(), Ok(alg));
+    }
+    assert_eq!(negotiated(rsa(None), vec![test_host_key("rsa-2048")], true).await.map(|n| n.2).as_deref(), Ok("ssh-rsa"), "with the legacy setting");
+    assert!(negotiated(rsa(None), vec![test_host_key("rsa-2048")], false).await.is_err(), "ssh-rsa without the legacy setting");
+}
+
+/// A-019: an ECDSA P-256 key whose private scalar OpenSSH wrote without its
+/// leading zero byte (about 1 key in 512) loads, plain and with its
+/// passphrase, through Solanum's own call (`decode_secret_key` on the PEM
+/// text, as `lib.rs` and `monitor.rs` load a saved key), and signs. ssh-key
+/// before 0.7.0 refused it ("length invalid"). Upstream's fixtures, made by
+/// ssh-keygen (`testdata/ssh-key-a019`, with their MIT notice).
+#[test]
+fn a_p256_key_with_a_short_scalar_decodes_and_signs() {
+    use base64::Engine as _;
+    let pem = |name: &str| {
+        let bytes = std::fs::read(format!("{}/testdata/ssh-key-a019/{name}.bin", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let body = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let lines: Vec<&str> = body.as_bytes().chunks(70).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n", lines.join("\n"))
+    };
+    let plain = decode_secret_key(&pem("id_ecdsa_p256_short"), None).expect("the short-scalar key loads");
+    let protected = decode_secret_key(&pem("id_ecdsa_p256_short.enc"), Some("password")).expect("and with its passphrase");
+    assert_eq!(plain.public_key(), protected.public_key(), "one key, plain and protected");
+    assert_eq!(plain.algorithm().as_str(), "ecdsa-sha2-nistp256");
+    let signature = plain.sign("solanum", russh::keys::HashAlg::Sha256, b"a login").expect("signs");
+    plain.public_key().verify("solanum", b"a login", &signature).expect("and the signature verifies");
+}
+
 /// What the switch in the bug report offers. Which of them wins is the
 /// client's order, whatever the legacy setting says: never SHA-1 with ECDH on
 /// offer.
@@ -140,6 +232,16 @@ async fn ecdh_wins_over_sha1_key_exchange_with_and_without_the_legacy_setting() 
     // Each curve works, not only the first.
     assert_eq!(negotiated_kex(vec![ECDH_SHA2_NISTP384], false).await.as_deref(), Ok("ecdh-sha2-nistp384"));
     assert_eq!(negotiated_kex(vec![ECDH_SHA2_NISTP521], false).await.as_deref(), Ok("ecdh-sha2-nistp521"));
+}
+
+/// DH groups 16 and 18, which Solanum offers again (russh 0.67 dropped them
+/// from its defaults), are negotiated: their names alone are pinned
+/// elsewhere, and a live server never picks them (ML-KEM comes first).
+#[tokio::test]
+async fn the_restored_dh_groups_are_negotiated() {
+    use russh::kex::{DH_G16_SHA512, DH_G18_SHA512};
+    assert_eq!(negotiated_kex(vec![DH_G16_SHA512], false).await.as_deref(), Ok("diffie-hellman-group16-sha512"));
+    assert_eq!(negotiated_kex(vec![DH_G18_SHA512], false).await.as_deref(), Ok("diffie-hellman-group18-sha512"));
 }
 
 /// SHA-1 key exchange stays behind the per-server opt-in.
@@ -211,7 +313,7 @@ async fn refused_channels_leave_the_terminal_and_the_session_open() {
     for _ in 0..3 {
         assert!(probe_alive(&handle, Duration::from_secs(2)).await, "a refused channel is no strike");
     }
-    assert!(!handle.lock().await.is_closed());
+    assert!(!handle.is_closed());
 
     // The terminal is untouched and still works.
     keys.send(TerminalCommand::Data(b"show version\n".to_vec())).await.unwrap();
@@ -221,13 +323,13 @@ async fn refused_channels_leave_the_terminal_and_the_session_open() {
         assert_eq!((seen.closes, seen.eofs), (0, 0), "nothing closed the terminal's channel");
     }
     assert!(!running.is_finished(), "the terminal is still running");
-    assert!(!handle.lock().await.is_closed());
+    assert!(!handle.is_closed());
 
     // Only closing its tab ends it, and then only its own channel.
     drop(keys);
     tokio::time::timeout(Duration::from_secs(5), running).await.unwrap().unwrap();
     assert!(eventually(|| seen.lock().unwrap().closes == 1).await);
-    assert!(!handle.lock().await.is_closed(), "the connection outlives the terminal's channel");
+    assert!(!handle.is_closed(), "the connection outlives the terminal's channel");
 }
 
 /// The identification string reaches the code that decides, the way the app's
@@ -238,9 +340,13 @@ async fn a_cisco_identification_string_makes_the_connection_terminal_only_up_fro
     use crate::ssh_connect::{open_feature_channel, open_terminal_channel, ChannelGate, TerminalOnly};
     use crate::ssh_test_server::{ed25519_key, serve, Script, Seen, Sessions, PASSWORD, USER};
 
-    struct Reads(Arc<ChannelGate>);
+    struct Reads {
+        gate: Arc<ChannelGate>,
+        unrequested: crate::ssh_connect::UnrequestedChannels,
+    }
     impl client::Handler for Reads {
         type Error = russh::Error;
+        crate::ssh_connect::refuse_unrequested_channels!();
         async fn check_server_key(&mut self, _offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
             Ok(true)
         }
@@ -250,17 +356,17 @@ async fn a_cisco_identification_string_makes_the_connection_terminal_only_up_fro
             _names: &russh::Names,
             session: &mut client::Session,
         ) -> Result<(), Self::Error> {
-            self.0.note_server_ident(session.remote_sshid());
+            self.gate.note_server_ident(session.remote_sshid());
             Ok(())
         }
     }
-    async fn connect(server_id: &'static str) -> (Arc<ChannelGate>, tokio::sync::Mutex<client::Handle<Reads>>, Arc<Mutex<Seen>>) {
+    async fn connect(server_id: &'static str) -> (Arc<ChannelGate>, crate::ssh_connect::Conn<Reads>, Arc<Mutex<Seen>>) {
         let served = serve(Script { sessions: Sessions::FirstOnly, server_id: Some(server_id), ..Script::default() }, vec![ed25519_key(1)]);
         let gate = Arc::new(ChannelGate::default());
         let config = Arc::new(build_ssh_client_config(&AlgorithmPolicy::default()));
-        let mut handle = client::connect_stream(config, served.stream, Reads(Arc::clone(&gate))).await.expect("handshake");
+        let mut handle = client::connect_stream(config, served.stream, Reads { gate: Arc::clone(&gate), unrequested: Default::default() }).await.expect("handshake");
         assert!(handle.authenticate_password(USER, PASSWORD).await.expect("login").success());
-        (gate, tokio::sync::Mutex::new(handle), served.seen)
+        (gate, crate::ssh_connect::Conn::new(handle), served.seen)
     }
 
     let (gate, handle, seen) = connect("SSH-2.0-Cisco-1.25").await;
@@ -307,10 +413,14 @@ type Seen = Arc<Mutex<Vec<(String, String)>>>;
 struct Probe {
     seen: Seen,
     echo_forwarded: bool,
+    unrequested: crate::ssh_connect::UnrequestedChannels,
 }
 
 impl client::Handler for Probe {
     type Error = russh::Error;
+
+    // As the app's handlers (A-001); remote forwards are echoed below.
+    crate::ssh_connect::refuse_unrequested_channels!(except forwarded_tcpip);
 
     async fn check_server_key(&mut self, offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = offered else {
@@ -330,13 +440,15 @@ impl client::Handler for Probe {
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if self.echo_forwarded {
-            reply.accept().await;
-            tokio::spawn(async move {
-                let (mut r, mut w) = tokio::io::split(channel.into_stream());
-                let _ = tokio::io::copy(&mut r, &mut w).await;
-            });
+        if !self.echo_forwarded {
+            drop(reply);
+            return self.unrequested.refuse();
         }
+        reply.accept().await;
+        tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(channel.into_stream());
+            let _ = tokio::io::copy(&mut r, &mut w).await;
+        });
         Ok(())
     }
 }
@@ -371,7 +483,7 @@ async fn try_connect_config(port: u16, echo_forwarded: bool, config: client::Con
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("tcp connect");
     let handle = tokio::time::timeout(
         Duration::from_secs(20),
-        client::connect_stream(Arc::new(config), tcp, Probe { seen: Arc::clone(&seen), echo_forwarded }),
+        client::connect_stream(Arc::new(config), tcp, Probe { seen: Arc::clone(&seen), echo_forwarded, unrequested: Default::default() }),
     )
     .await
     .expect("handshake timed out");
@@ -613,7 +725,7 @@ async fn live_a_key_and_then_a_password_log_in() {
 #[tokio::test]
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_the_liveness_probe_gets_an_answer_from_openssh() {
-    let handle = tokio::sync::Mutex::new(logged_in(MODERN, false).await);
+    let handle = crate::ssh_connect::Conn::new(logged_in(MODERN, false).await);
     for _ in 0..3 {
         assert!(crate::ssh_connect::probe_alive(&handle, Duration::from_secs(5)).await);
     }
@@ -682,7 +794,7 @@ async fn exec_output(handle: &client::Handle<Probe>, command: &str) -> String {
 async fn live_stopping_a_log_stream_ends_the_remote_command() {
     use rand::Rng;
     let control = logged_in(MODERN, false).await;
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let tag = format!("{:012x}", rand::thread_rng().gen::<u64>() & 0xffff_ffff_ffff);
     let marker = |which: &str| format!("/tmp/solanum-f041-{which}-{tag}");
     // A pattern that matches the marker but not the command line searching for it.
@@ -699,7 +811,7 @@ async fn live_stopping_a_log_stream_ends_the_remote_command() {
     let sink = crate::docker::LogSink { text: Box::new(|_| {}), closed: Box::new(|| {}) };
     streams.start("logs".into(), "session-1".into(), stopped, sink).await;
 
-    let old_way = handle.lock().await.channel_open_session().await.unwrap();
+    let old_way = handle.raw().channel_open_session().await.unwrap();
     old_way.exec(true, follow("old")).await.unwrap();
 
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -770,7 +882,7 @@ fn quiet_events() -> crate::tunnel::TunnelEvents {
 
 /// Starts a tunnel through the app's tunnel code on `handle`.
 async fn tunnel_on(
-    handle: &Arc<tokio::sync::Mutex<client::Handle<Probe>>>,
+    handle: &Arc<crate::ssh_connect::Conn<Probe>>,
     tunnels: &crate::tunnel::TunnelMap,
     kind: &str,
     local: &str,
@@ -786,7 +898,7 @@ async fn tunnel_on(
 #[tokio::test]
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_a_bare_remote_port_listens_on_the_server_s_loopback_only() {
-    let owner = Arc::new(tokio::sync::Mutex::new(logged_in(GATEWAY_PORTS, false).await));
+    let owner = Arc::new(crate::ssh_connect::Conn::new(logged_in(GATEWAY_PORTS, false).await));
     let tunnels = crate::tunnel::TunnelMap::default();
     tunnel_on(&owner, &tunnels, "R", "18030", "127.0.0.1:9").await.expect("bare port forwarded");
     tunnel_on(&owner, &tunnels, "R", "0.0.0.0:18031", "127.0.0.1:9").await.expect("wide bind forwarded");
@@ -810,8 +922,8 @@ async fn live_a_bare_remote_port_listens_on_the_server_s_loopback_only() {
 #[tokio::test]
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_an_ipv6_target_reaches_the_server_without_brackets() {
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
-    let bracketed = handle.lock().await.channel_open_direct_tcpip("[::1]", MODERN as u32, "127.0.0.1", 0).await;
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
+    let bracketed = handle.open_direct_tcpip(("[::1]", MODERN as u32), ("127.0.0.1", 0), Duration::from_secs(10)).await;
     assert!(bracketed.is_err(), "the server must refuse [::1]");
     let tunnels = crate::tunnel::TunnelMap::default();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -820,6 +932,47 @@ async fn live_an_ipv6_target_reaches_the_server_without_brackets() {
     let mut banner = [0u8; 15];
     tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut banner)).await.unwrap().unwrap();
     assert_eq!(&banner, b"SSH-2.0-OpenSSH", "sshd answered on ::1");
+    crate::tunnel::stop_all(&tunnels).await;
+}
+
+/// A-004: a dynamic tunnel's connections open side by side against OpenSSH,
+/// each on its own channel: twenty SOCKS5 requests at once, each reading the
+/// banner of one of the fixture's sshd instances (two per instance, under
+/// OpenSSH's `MaxStartups`).
+#[tokio::test]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_a_dynamic_tunnel_opens_many_connections_at_once() {
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
+    let tunnels = crate::tunnel::TunnelMap::default();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    tunnel_on(&handle, &tunnels, "D", &port.to_string(), "").await.expect("started");
+    let clients: Vec<_> = (0..20u16)
+        .map(|i| {
+            tokio::spawn(async move {
+                let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+                client.write_all(&[5, 1, 0]).await?;
+                let mut method = [0u8; 2];
+                client.read_exact(&mut method).await?;
+                let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+                request.extend_from_slice(&(2201 + i % 10).to_be_bytes());
+                client.write_all(&request).await?;
+                let mut reply = [0u8; 10];
+                client.read_exact(&mut reply).await?;
+                let mut banner = [0u8; 15];
+                client.read_exact(&mut banner).await?;
+                Ok::<_, std::io::Error>((method, reply[1], banner))
+            })
+        })
+        .collect();
+    for (i, client) in clients.into_iter().enumerate() {
+        let (method, granted, banner) = tokio::time::timeout(Duration::from_secs(20), client)
+            .await
+            .expect("in time")
+            .unwrap()
+            .unwrap_or_else(|e| panic!("connection {i}: {e}"));
+        assert_eq!((method, granted), ([5, 0], 0), "connection {i}");
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH", "connection {i}");
+    }
     crate::tunnel::stop_all(&tunnels).await;
 }
 
@@ -840,7 +993,7 @@ async fn live_sftp_roundtrip_with_a_multi_megabyte_file() {
     let handle = logged_in(MODERN, false).await;
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
-    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream()).await.unwrap();
+    let sftp = crate::new_sftp_session(channel.into_stream()).await.unwrap();
 
     let dir = "/tmp/solanum-sftp-test";
     let _ = sftp.remove_dir(dir).await;
@@ -880,6 +1033,142 @@ async fn live_sftp_roundtrip_with_a_multi_megabyte_file() {
     sftp.remove_dir(dir).await.unwrap();
 }
 
+/// What SFTP moves per second on both kinds of connection that carry it
+/// (batch 7B): the shared one's 2 MiB window and the dedicated `::sftp`
+/// one's 8 MiB, each with the compression Solanum negotiates (the fixture's
+/// sshd takes `zlib@openssh.com`, which then sets the pace) and without
+/// (where the window shows). It asserts only that the bytes come back; the
+/// speeds are printed (`--nocapture`), to be compared across russh updates.
+/// With `SOLANUM_SSH_CONTAINER` naming the fixture container, started with
+/// `NET_ADMIN` and `tc` in its image (`run-live-tests.sh` does both), it
+/// measures again with 50 ms added to every packet the server sends;
+/// without them that part is skipped, never failed.
+#[tokio::test]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_sftp_throughput() {
+    use crate::ssh_connect::{build_ssh_client_config_for, ConnectionKind};
+    const SIZE: usize = 256 * 1024 * 1024;
+    let configs = || {
+        [("shared connection, 2 MiB window", ConnectionKind::Shared), ("::sftp connection, 8 MiB window", ConnectionKind::Sftp)].into_iter().flat_map(|(label, kind)| {
+            [true, false].map(|compressed| {
+                let mut config = build_ssh_client_config_for(&AlgorithmPolicy::default(), kind);
+                if !compressed {
+                    config.preferred.compression = std::borrow::Cow::Borrowed(&[russh::compression::NONE]);
+                }
+                (format!("{label}, {}", if compressed { "zlib" } else { "no compression" }), config)
+            })
+        })
+    };
+    for (label, config) in configs() {
+        sftp_throughput(&format!("loopback, {label}"), config, SIZE).await;
+    }
+    let Some(delay) = NetemDelay::add() else { return };
+    for (label, config) in configs() {
+        sftp_throughput(&format!("50 ms, {label}"), config, SIZE).await;
+    }
+    drop(delay);
+}
+
+/// 50 ms added to every packet the fixture container sends, taken away again
+/// when dropped (a failed test included: the other live tests share it).
+struct NetemDelay(String);
+
+impl NetemDelay {
+    fn add() -> Option<Self> {
+        let Ok(name) = std::env::var("SOLANUM_SSH_CONTAINER") else {
+            eprintln!("sftp throughput: the delayed part is skipped (SOLANUM_SSH_CONTAINER is not set)");
+            return None;
+        };
+        // netem's default queue of 1,000 packets would drop some of a fast
+        // link's 50 ms in flight.
+        let added = std::process::Command::new("docker")
+            .args(["exec", &name, "tc", "qdisc", "add", "dev", "eth0", "root", "netem", "delay", "50ms", "limit", "100000"])
+            .output();
+        match added {
+            Ok(out) if out.status.success() => Some(Self(name)),
+            Ok(out) => {
+                eprintln!("sftp throughput: the delayed part is skipped (tc: {})", String::from_utf8_lossy(&out.stderr).trim());
+                None
+            }
+            Err(e) => {
+                eprintln!("sftp throughput: the delayed part is skipped (docker: {e})");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for NetemDelay {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("docker").args(["exec", &self.0, "tc", "qdisc", "del", "dev", "eth0", "root"]).status();
+    }
+}
+
+/// Uploads `size` bytes (a 16 MiB pseudo-random block, again and again: the
+/// connection's compression sees only its 32 KiB window, so it cannot tell),
+/// downloads them, checks them and prints both speeds.
+async fn sftp_throughput(label: &str, config: client::Config, size: usize) {
+    use russh_sftp::protocol::OpenFlags;
+    const BLOCK: usize = 16 * 1024 * 1024;
+    assert_eq!(size % BLOCK, 0);
+    let mut state = 0x2545F4914F6CDD1Du64;
+    let block: Vec<u8> = (0..BLOCK)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let (mut handle, _) = connect_config(MODERN, false, config).await;
+    assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
+    let channel = handle.channel_open_session().await.unwrap();
+    channel.request_subsystem(true, "sftp").await.unwrap();
+    let sftp = crate::new_sftp_session(channel.into_stream()).await.unwrap();
+    let path = "/tmp/solanum-sftp-throughput.bin";
+    let bound = Duration::from_secs(600);
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(bound, async {
+        let mut remote = sftp.open_with_flags(path, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE).await.unwrap();
+        for _ in 0..size / BLOCK {
+            // 256 KiB at a time, as the app's uploader writes.
+            for chunk in block.chunks(256 * 1024) {
+                remote.write_all(chunk).await.unwrap();
+            }
+        }
+        remote.shutdown().await.unwrap();
+    })
+    .await
+    .expect("the upload finishes");
+    let up = started.elapsed();
+    assert_eq!(sftp.metadata(path).await.unwrap().size, Some(size as u64));
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(bound, async {
+        let mut remote = sftp.open(path).await.unwrap();
+        let mut back = vec![0u8; BLOCK];
+        for n in 0..size / BLOCK {
+            remote.read_exact(&mut back).await.unwrap();
+            assert!(back == block, "block {n} comes back as it was sent");
+        }
+        assert_eq!(remote.read(&mut back[..1]).await.unwrap(), 0, "nothing after the end");
+    })
+    .await
+    .expect("the download finishes");
+    let down = started.elapsed();
+    sftp.remove_file(path).await.unwrap();
+
+    let mib = (size / (1024 * 1024)) as f64;
+    eprintln!(
+        "sftp throughput, {label}: {mib:.0} MiB up in {:.1} s ({:.0} MiB/s), down in {:.1} s ({:.0} MiB/s)",
+        up.as_secs_f64(),
+        mib / up.as_secs_f64(),
+        down.as_secs_f64(),
+        mib / down.as_secs_f64()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Live tests of the SFTP helpers (atomic_transfer.rs)
 // ---------------------------------------------------------------------------
@@ -889,7 +1178,7 @@ async fn sftp_session() -> (client::Handle<Probe>, russh_sftp::client::SftpSessi
     let handle = logged_in(MODERN, false).await;
     let channel = handle.channel_open_session().await.unwrap();
     channel.request_subsystem(true, "sftp").await.unwrap();
-    let sftp = russh_sftp::client::SftpSession::new(channel.into_stream()).await.unwrap();
+    let sftp = crate::new_sftp_session(channel.into_stream()).await.unwrap();
     (handle, sftp)
 }
 
@@ -1307,6 +1596,26 @@ async fn live_folder_delete_removes_the_contents_but_never_follows_a_link() {
     assert!(crate::remove_remote_tree(&sftp, &format!("{outside}/keep.txt")).await.is_err(), "a file is not a folder");
 }
 
+/// A-002: a folder of a few thousand files on OpenSSH (it sends about 100
+/// names per answer) goes through the capped listing whole, every name in
+/// it, and is deleted whole.
+#[tokio::test]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_a_large_folder_is_listed_and_deleted_whole() {
+    let (_handle, sftp) = sftp_session().await;
+    let dir = fresh_dir(&sftp, "large-folder").await;
+    for i in 0..3000 {
+        put(&sftp, &format!("{dir}/f{i:04}"), b"").await;
+    }
+    let listing = crate::sftp_list::list_dir(&sftp, &dir, None).await.unwrap();
+    assert_eq!(listing.cut, None);
+    let mut names: Vec<String> = listing.entries.iter().map(|e| e.name.clone()).filter(|n| n != "." && n != "..").collect();
+    names.sort();
+    assert_eq!(names, (0..3000).map(|i| format!("f{i:04}")).collect::<Vec<_>>());
+    crate::remove_remote_tree(&sftp, &dir).await.unwrap();
+    assert!(sftp.symlink_metadata(&dir).await.is_err());
+}
+
 #[tokio::test]
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_mode_and_owner_changes_touch_nothing_else() {
@@ -1386,6 +1695,12 @@ fn mirror_recorder() -> (crate::mirror::MirrorEvents, Arc<Mutex<MirrorSeen>>) {
     (events, seen)
 }
 
+/// How long a mirror test waits for something the watcher should do (an
+/// upload, a deletion, a pause): a passing run returns as soon as it happens,
+/// so the bound only matters on a loaded machine, where 20 s once missed a
+/// deletion's 2 s settle (A-010).
+const WATCHER_WAIT: u64 = 60;
+
 /// Wait (up to `secs`) until `done` holds.
 async fn within(secs: u64, done: impl Fn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
@@ -1421,11 +1736,11 @@ fn mirror_spec(local: &std::path::Path, remote: &str) -> crate::mirror::MirrorSp
 async fn running_mirror(
     spec: crate::mirror::MirrorSpec,
 ) -> (crate::mirror::MirrorMap, String, Arc<Mutex<MirrorSeen>>) {
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
     let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), spec).await.expect("mirror starts");
-    let watching = within(30, || seen.lock().unwrap().states.iter().any(|s| s == "watching" || s == "error")).await;
+    let watching = within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "watching" || s == "error")).await;
     assert!(watching, "the mirror reaches the watching state");
     assert!(
         !seen.lock().unwrap().states.iter().any(|s| s == "error"),
@@ -1459,7 +1774,7 @@ async fn live_mirror_syncs_a_folder_and_watches_it() {
     std::fs::write(local.join("c.txt"), b"charlie").unwrap();
     let c = format!("{remote}/c.txt");
     let mut uploaded = false;
-    for _ in 0..100 {
+    for _ in 0..WATCHER_WAIT * 10 {
         if remote_content(&sftp, &c).await.as_deref() == Some(&b"charlie"[..]) {
             uploaded = true;
             break;
@@ -1544,7 +1859,7 @@ async fn live_mirror_uploads_a_folder_moved_in_with_its_files() {
 
     std::fs::rename(outside.join("proj"), local.join("proj")).unwrap();
     assert!(
-        remote_becomes(&sftp, &format!("{remote}/proj/sub/b.txt"), Some(&b"bravo"[..]), 15).await,
+        remote_becomes(&sftp, &format!("{remote}/proj/sub/b.txt"), Some(&b"bravo"[..]), WATCHER_WAIT).await,
         "the files of a folder moved in reach the server: {:?}",
         remote_files(&sftp, &remote).await
     );
@@ -1554,7 +1869,7 @@ async fn live_mirror_uploads_a_folder_moved_in_with_its_files() {
     // one goes to the trash, soft delete being on).
     std::fs::rename(local.join("proj"), local.join("renamed")).unwrap();
     assert!(
-        remote_becomes(&sftp, &format!("{remote}/renamed/sub/b.txt"), Some(&b"bravo"[..]), 15).await,
+        remote_becomes(&sftp, &format!("{remote}/renamed/sub/b.txt"), Some(&b"bravo"[..]), WATCHER_WAIT).await,
         "the files of a renamed folder reach the server: {:?}",
         remote_files(&sftp, &remote).await
     );
@@ -1590,7 +1905,7 @@ async fn live_mirror_an_event_on_an_existing_folder_walks_nothing() {
     }
     std::fs::write(local.join("keep/new.txt"), b"new").unwrap();
     assert!(
-        remote_becomes(&sftp, &format!("{remote}/keep/new.txt"), Some(&b"new"[..]), 15).await,
+        remote_becomes(&sftp, &format!("{remote}/keep/new.txt"), Some(&b"new"[..]), WATCHER_WAIT).await,
         "the new file is uploaded by its own event: {:?}",
         seen.lock().unwrap().logs
     );
@@ -1651,7 +1966,7 @@ async fn live_mirror_keeps_mode_links_and_the_replaced_version() {
 
     // A watcher upload: same rules, and no copy of your own previous upload.
     std::fs::write(local.join("tool.sh"), b"#!/bin/sh\necho third\n").unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/tool.sh"), Some(b"#!/bin/sh\necho third\n"), 20).await);
+    assert!(remote_becomes(&sftp, &format!("{remote}/tool.sh"), Some(b"#!/bin/sh\necho third\n"), WATCHER_WAIT).await);
     assert_eq!(mode(sftp.metadata(format!("{remote}/tool.sh")).await.unwrap()), 0o754);
     assert_eq!(remote_files(&sftp, &format!("{remote}/.solanum-trash")).await.len(), kept.len(), "watcher uploads keep no copies");
     assert_eq!(listing(&sftp, &remote).await, vec![".solanum-trash", "link.conf", "new.sh", "secret.txt", "tool.sh"]);
@@ -1678,7 +1993,7 @@ async fn live_mirror_stamps_uploads_with_the_local_mtime() {
     filetime::set_file_mtime(local.join("later.txt"), filetime::FileTime::from_unix_time(1_100_000_000, 0)).unwrap();
     let later = format!("{remote}/later.txt");
     let mut stamped = false;
-    for _ in 0..200 {
+    for _ in 0..WATCHER_WAIT * 10 {
         if sftp.metadata(&later).await.ok().and_then(|m| m.mtime) == Some(1_100_000_000) {
             stamped = true;
             break;
@@ -1689,7 +2004,7 @@ async fn live_mirror_stamps_uploads_with_the_local_mtime() {
     crate::mirror::stop(&map, &id).await.unwrap();
 
     // A second start finds nothing to do.
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let report = crate::mirror::dry_run(handle, mirror_spec(&local, &remote)).await.unwrap();
     assert!(report.entries.is_empty(), "{:?}", report.entries);
     let _ = std::fs::remove_dir_all(&local);
@@ -1713,7 +2028,7 @@ async fn live_mirror_leaves_alone_what_it_could_not_check() {
     std::fs::write(local.join("locked/x.txt"), b"local copy, longer").unwrap();
     std::fs::write(local.join("plain.txt"), b"plain").unwrap();
 
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let report = crate::mirror::dry_run(handle, mirror_spec(&local, &remote)).await;
     sftp.set_metadata(&locked, crate::mode_change(0o755)).await.unwrap();
     let report = report.unwrap();
@@ -1728,6 +2043,39 @@ async fn live_mirror_leaves_alone_what_it_could_not_check() {
         "and it is reported: {:?}",
         report.problems
     );
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// A-010's mirror race, made exact: the recorder writes a local file inside
+/// the update that says "watching" (updates are reported inline, from the
+/// mirror's own task), so the file appears at the very moment the window
+/// learns the mirror watches. It must reach the server. When "watching" was
+/// reported before the watch was armed, it never did.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_sees_a_change_made_as_it_reports_watching() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-at-watching").await;
+    let local = local_dir("at-watching");
+    std::fs::write(local.join("first.txt"), b"first").unwrap();
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
+    let map: crate::mirror::MirrorMap = Arc::default();
+    let (mut events, seen) = mirror_recorder();
+    let record = Arc::clone(&events.update);
+    let (written, at_watching) = (Arc::new(AtomicBool::new(false)), local.join("at-watching.txt"));
+    let written_in = Arc::clone(&written);
+    events.update = Arc::new(move |status: &crate::mirror::MirrorStatus| {
+        if status.state == "watching" && !written_in.swap(true, SeqCst) {
+            std::fs::write(&at_watching, b"made as it said watching").unwrap();
+        }
+        record(status);
+    });
+    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote)).await.expect("mirror starts");
+    assert!(within(WATCHER_WAIT, || written.load(SeqCst)).await, "never watching: {:?}", seen.lock().unwrap().logs);
+    let arrived = remote_becomes(&sftp, &format!("{remote}/at-watching.txt"), Some(&b"made as it said watching"[..]), WATCHER_WAIT).await;
+    assert!(arrived, "a file made as the mirror said watching was missed: {:?}", seen.lock().unwrap().logs);
+    crate::mirror::stop(&map, &id).await.unwrap();
     let _ = std::fs::remove_dir_all(&local);
 }
 
@@ -1746,17 +2094,18 @@ async fn live_mirror_trash_keeps_the_relative_path() {
     for f in ["gone/a.txt", "gone/b.txt", "gone/inner/c.txt"] {
         std::fs::write(local.join(f), f.as_bytes()).unwrap();
     }
-    let (map, id, _seen) = running_mirror(mirror_spec(&local, &remote)).await;
+    let (map, id, seen) = running_mirror(mirror_spec(&local, &remote)).await;
+    let logs = || seen.lock().unwrap().logs.clone();
 
     std::fs::remove_file(local.join("sub/deep/file.txt")).unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/sub/deep/file.txt"), None, 20).await);
+    assert!(remote_becomes(&sftp, &format!("{remote}/sub/deep/file.txt"), None, WATCHER_WAIT).await, "the mirror logged: {:?}", logs());
     let trash = format!("{remote}/.solanum-trash");
     let kept = remote_files(&sftp, &trash).await;
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].ends_with("/sub/deep/file.txt"), "the relative path is kept: {kept:?}");
 
     std::fs::remove_dir_all(local.join("gone")).unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/gone/a.txt"), None, 20).await);
+    assert!(remote_becomes(&sftp, &format!("{remote}/gone/a.txt"), None, WATCHER_WAIT).await, "the mirror logged: {:?}", logs());
     tokio::time::sleep(Duration::from_secs(2)).await;
     let kept: Vec<String> = remote_files(&sftp, &trash).await.into_iter().filter(|p| !p.ends_with("/sub/deep/file.txt")).collect();
     let stamps: std::collections::BTreeSet<&str> = kept.iter().map(|p| p.split('/').next().unwrap()).collect();
@@ -1817,7 +2166,7 @@ async fn live_mirror_never_goes_through_a_local_link() {
 
     std::fs::write(outside.join("secret.txt"), b"not for the server").unwrap();
     std::fs::write(local.join("ok.txt"), b"ok").unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/ok.txt"), Some(b"ok"), 20).await, "the watcher runs");
+    assert!(remote_becomes(&sftp, &format!("{remote}/ok.txt"), Some(b"ok"), WATCHER_WAIT).await, "the watcher runs");
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(remote_content(&sftp, &format!("{remote}/linkdir/secret.txt")).await, None, "nothing behind the link is uploaded");
 
@@ -1845,23 +2194,23 @@ async fn live_mirror_pauses_on_a_mass_delete() {
         std::fs::remove_file(local.join(format!("f{i:02}.txt"))).unwrap();
     }
     let held = || seen.lock().unwrap().last.as_ref().map(|s| (s.state.clone(), s.held_deletes));
-    assert!(within(10, || held() == Some(("paused".into(), 60))).await, "paused with 60 held: {:?}", held());
+    assert!(within(WATCHER_WAIT, || held() == Some(("paused".into(), 60))).await, "paused with 60 held: {:?}", held());
     tokio::time::sleep(Duration::from_secs(1)).await;
     let left: Vec<String> = remote_files(&sftp, &remote).await.into_iter().filter(|p| !p.starts_with(".solanum-trash")).collect();
     assert_eq!(left.len(), 62, "nothing is deleted on the server yet");
 
     // Uploads go on while deletions are held; more deletions join the held ones.
     std::fs::write(local.join("new.txt"), b"new").unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/new.txt"), Some(b"new"), 20).await);
+    assert!(remote_becomes(&sftp, &format!("{remote}/new.txt"), Some(b"new"), WATCHER_WAIT).await);
     std::fs::remove_file(local.join("extra.txt")).unwrap();
-    assert!(within(10, || held() == Some(("paused".into(), 61))).await, "61 held: {:?}", held());
+    assert!(within(WATCHER_WAIT, || held() == Some(("paused".into(), 61))).await, "61 held: {:?}", held());
     // A held path that exists again is not deleted by Resume.
     std::fs::write(local.join("f00.txt"), b"back").unwrap();
-    assert!(remote_becomes(&sftp, &format!("{remote}/f00.txt"), Some(b"back"), 20).await);
+    assert!(remote_becomes(&sftp, &format!("{remote}/f00.txt"), Some(b"back"), WATCHER_WAIT).await);
 
     crate::mirror::resume(&map, &id).await.unwrap();
     let mut applied = false;
-    for _ in 0..200 {
+    for _ in 0..WATCHER_WAIT * 10 {
         let left: Vec<String> = remote_files(&sftp, &remote).await.into_iter().filter(|p| !p.starts_with(".solanum-trash")).collect();
         if left == ["f00.txt", "keep.txt", "new.txt"] {
             applied = true;
@@ -1893,10 +2242,10 @@ async fn live_mirror_pauses_when_the_local_folder_goes() {
     let (map, id, seen) = running_mirror(mirror_spec(&local, &remote)).await;
     std::fs::remove_dir_all(&local).unwrap();
     let paused = || seen.lock().unwrap().last.as_ref().is_some_and(|s| s.state == "paused" && s.pause_reason.as_deref().is_some_and(|r| r.contains("gone")));
-    assert!(within(10, paused).await, "{:?}", seen.lock().unwrap().last);
+    assert!(within(WATCHER_WAIT, paused).await, "{:?}", seen.lock().unwrap().last);
     // Resume is refused while the folder is still missing.
     crate::mirror::resume(&map, &id).await.unwrap();
-    assert!(within(10, || seen.lock().unwrap().logs.iter().any(|(event, _, _)| event == "resume-refused")).await);
+    assert!(within(WATCHER_WAIT, || seen.lock().unwrap().logs.iter().any(|(event, _, _)| event == "resume-refused")).await);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let left: Vec<String> = remote_files(&sftp, &remote).await.into_iter().filter(|p| !p.starts_with(".solanum-trash")).collect();
     assert_eq!(left, vec!["a.txt", "b.txt", "c.txt"], "the server keeps everything");
@@ -1967,10 +2316,10 @@ async fn live_mirror_stop_returns_on_a_frozen_link() {
     assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
-    let id = crate::mirror::start(events, "s1".into(), Arc::new(tokio::sync::Mutex::new(handle)), Arc::clone(&map), mirror_spec(&local, &remote))
+    let id = crate::mirror::start(events, "s1".into(), Arc::new(crate::ssh_connect::Conn::new(handle)), Arc::clone(&map), mirror_spec(&local, &remote))
         .await
         .unwrap();
-    assert!(within(30, || seen.lock().unwrap().states.iter().any(|s| s == "watching")).await);
+    assert!(within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "watching")).await);
 
     link.frozen.store(true, std::sync::atomic::Ordering::SeqCst);
     for i in 0..3 {
@@ -1978,7 +2327,7 @@ async fn live_mirror_stop_returns_on_a_frozen_link() {
     }
     // Debounce (0.5 s), then the worker is inside its first event.
     let busy = || seen.lock().unwrap().last.as_ref().is_some_and(|s| s.queue_depth > 0);
-    assert!(within(10, busy).await, "the worker is working on the queued events");
+    assert!(within(WATCHER_WAIT, busy).await, "the worker is working on the queued events");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = std::time::Instant::now();
     let stopped = tokio::time::timeout(Duration::from_secs(90), crate::mirror::stop(&map, &id)).await;
@@ -2010,11 +2359,11 @@ async fn live_mirror_stop_during_the_initial_sync_leaves_the_server_file_whole()
     big.set_len(300 * 1024 * 1024).unwrap();
     drop(big);
 
-    let handle = Arc::new(tokio::sync::Mutex::new(logged_in(MODERN, false).await));
+    let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
     let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote)).await.unwrap();
-    assert!(within(30, || seen.lock().unwrap().states.iter().any(|s| s == "initial-sync")).await);
+    assert!(within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "initial-sync")).await);
     let started = std::time::Instant::now();
     crate::mirror::stop(&map, &id).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(6), "stop took {:?}", started.elapsed());
@@ -2069,7 +2418,7 @@ async fn shell_prints(shell: &mut russh::Channel<client::Msg>, text: &str) -> bo
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_a_host_with_one_session_keeps_its_terminal() {
     use crate::ssh_connect::{open_terminal_channel, probe_alive, ChannelGate, TerminalOnly};
-    let handle = tokio::sync::Mutex::new(logged_in(ONE_SESSION, false).await);
+    let handle = crate::ssh_connect::Conn::new(logged_in(ONE_SESSION, false).await);
     let gate = ChannelGate::default();
     let mut shell = open_terminal_channel(&handle, &gate).await.unwrap();
     shell.request_pty(false, "xterm-256color", 80, 24, 0, 0, &[]).await.unwrap();
@@ -2081,7 +2430,7 @@ async fn live_a_host_with_one_session_keeps_its_terminal() {
     assert!(crate::open_sftp_on(&handle, &gate).await.is_err());
 
     assert!(probe_alive(&handle, Duration::from_secs(5)).await);
-    assert!(!handle.lock().await.is_closed());
+    assert!(!handle.is_closed());
     shell.data(&b"echo alive-$((40+2))\n"[..]).await.unwrap();
     assert!(shell_prints(&mut shell, "alive-42").await, "the shell still answers");
 }
@@ -2093,7 +2442,7 @@ async fn live_a_host_with_one_session_keeps_its_terminal() {
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_a_shell_that_exits_ends_its_terminal_and_leaves_the_connection() {
     use crate::terminal_io::{pump, Ended, SshTerminal};
-    let handle = tokio::sync::Mutex::new(logged_in(MODERN, false).await);
+    let handle = crate::ssh_connect::Conn::new(logged_in(MODERN, false).await);
     let shell = crate::ssh_connect::open_session_channel(&handle).await.unwrap();
     shell.request_pty(false, "xterm-256color", 80, 24, 0, 0, &[]).await.unwrap();
     shell.request_shell(true).await.unwrap();
@@ -2103,7 +2452,7 @@ async fn live_a_shell_that_exits_ends_its_terminal_and_leaves_the_connection() {
     keys.send(crate::ssh_manager::TerminalCommand::Data(b"exit\n".to_vec())).await.unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(10), running).await.expect("the shell did not end").unwrap();
     assert_eq!(ended, Ended::ByPeer, "the server closed the shell's channel");
-    assert!(!handle.lock().await.is_closed(), "OpenSSH keeps the connection: closing it is the client's job");
+    assert!(!handle.is_closed(), "OpenSSH keeps the connection: closing it is the client's job");
     assert!(crate::ssh_connect::probe_alive(&handle, Duration::from_secs(5)).await);
 }
 
@@ -2113,7 +2462,7 @@ async fn live_a_shell_that_exits_ends_its_terminal_and_leaves_the_connection() {
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_a_normal_host_keeps_every_feature() {
     use crate::ssh_connect::{open_terminal_channel, ChannelGate};
-    let handle = tokio::sync::Mutex::new(logged_in(MODERN, false).await);
+    let handle = crate::ssh_connect::Conn::new(logged_in(MODERN, false).await);
     let gate = ChannelGate::default();
     let mut shell = open_terminal_channel(&handle, &gate).await.unwrap();
     shell.request_pty(false, "xterm-256color", 80, 24, 0, 0, &[]).await.unwrap();
@@ -2199,7 +2548,7 @@ async fn live_scripts_run_in_sh_whatever_the_login_shell() {
         assert!(snap.mem_total_kb > 0 && snap.disk_total_kb > 0, "{user}: monitor probe {snap:?}");
         assert_eq!(snap.custom_text.get("m").map(String::as_str), Some("42"), "{user}: custom metric");
 
-        let shared = tokio::sync::Mutex::new(handle);
+        let shared = crate::ssh_connect::Conn::new(handle);
         let live = crate::info_script_on(&shared, &Default::default(), BUILTIN_PROBE, 20).await.expect("live strip");
         let live = parse_probe(&live.data).unwrap();
         assert!(live.mem_total_kb > 0, "{user}: live strip");
@@ -2224,7 +2573,7 @@ async fn live_scripts_run_in_sh_whatever_the_login_shell() {
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_a_long_output_keeps_its_exit_code_and_the_right_end() {
     use crate::docker::{run_capture_on, Keep};
-    let shared = tokio::sync::Mutex::new(logged_in(MODERN, false).await);
+    let shared = crate::ssh_connect::Conn::new(logged_in(MODERN, false).await);
     let tail = run_capture_on(&shared, &Default::default(), "seq 1 1000000", 60, Keep::Tail).await.unwrap();
     assert_eq!(tail.code, 0, "exit status kept");
     assert!(tail.truncated, "cut");
@@ -2284,7 +2633,7 @@ async fn live_a_log_stream_started_as_a_script_is_ended_by_stop() {
     use rand::Rng;
     for user in [USER, "cshuser"] {
         let control = logged_in(MODERN, false).await;
-        let handle = Arc::new(tokio::sync::Mutex::new(logged_in_as(MODERN, user).await));
+        let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in_as(MODERN, user).await));
         let m = format!("/tmp/solanum-f071-{:012x}", rand::thread_rng().gen::<u64>() & 0xffff_ffff_ffff);
         let (head, tail) = m.split_at(1);
         let running = format!("grep -l '[{head}]{tail}' /proc/[0-9]*/cmdline 2>/dev/null; true");

@@ -1,6 +1,6 @@
 [package]
 name = "solanum"
-version = "1.1.3"
+version = "1.1.4"
 description = "Solanum SSH Client"
 authors = ["joffrey-b"]
 license = "GPL-3.0-only"
@@ -63,22 +63,13 @@ overflow-checks = false
 
 [dependencies]
 tauri = { version = "2.1", features = [] }
-# tauri-plugin-opener replaces the `open` crate for URL opening — the latter
-# is excluded on Android (no equivalent crate), so before this plugin the
-# About-panel "open repo / website" buttons returned a literal "external
-# URLs not wired on Android yet" error. The plugin bridges to ACTION_VIEW
-# on Android and to xdg-open / open / start on desktop, so the same Rust
-# call works everywhere. We keep `open` for file/folder open-with calls
-# (Live Edit, Open in Explorer) which are desktop-only by design and
-# already cfg-gated.
-tauri-plugin-opener = "2"
 # Terminal copy/paste needs real OS clipboard access, not the webview's own
 # navigator.clipboard: WebKitGTK's Async Clipboard API readText() only
 # reliably returns text the page itself just wrote, and denies reading
 # clipboard content set by any other application. This plugin talks to the
 # OS clipboard over Tauri's own IPC instead, so it isn't subject to that (or
-# any other webview's) clipboard permission model. Cross-platform like
-# tauri-plugin-opener above, not desktop-only like window-state below — it
+# any other webview's) clipboard permission model. Cross-platform, not
+# desktop-only like window-state below — it
 # has (text-only) Android/iOS support too, which a lighter-weight
 # desktop-only crate like `arboard` alone doesn't provide, so it stays the
 # right choice despite pulling in its own optional image-clipboard support
@@ -101,15 +92,37 @@ socket2 = { version = "0.6", features = ["all"] }
 rusqlite = { version = "0.41", features = ["bundled", "serialize"] }
 # `zeroize`: derive_key clears Argon2's working memory after use (N-005).
 argon2 = { version = "0.5", features = ["zeroize"] }
-aes-gcm = "0.10"
+# `zeroize`: aes-gcm wipes the GHASH key it derives while setting up, and
+# aes (named only for its feature) wipes its round keys when the cipher is
+# dropped. AES-256's first two round keys are the vault key itself, and the
+# cipher is set up at every save and unlock.
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
+# And polyval (named only for its feature) wipes the GHASH key the cipher
+# keeps, where it uses its software backend: arm64 and armv7 (the phones,
+# Apple silicon). On x86 and x86_64 its autodetect backend has no Drop, so
+# there the key stays (derived from the vault key, not the key).
+polyval = { version = "0.6", default-features = false, features = ["zeroize"] }
 rand = "0.8"
 directories = "5.0"
 # SSH stack. russh's `ring` backend is selected on purpose: `ring` is already
 # in the tree through rustls (reqwest), whereas the default `aws-lc-rs` would
 # add a second crypto library that needs cmake/NASM on Windows and Android.
-# `rsa` keeps RSA host/user keys (pure Rust, no OpenSSL) and legacy KEX/MAC
-# are built in, so no OpenSSL, Perl or vendored libcrypto is needed anymore.
-russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+# Pure Rust, no OpenSSL, Perl or vendored libcrypto. Since 0.67 russh builds
+# only the algorithms its features name; these are exactly what Solanum
+# offers (`ssh_connect::build_ssh_client_config`, pinned by a test):
+# chacha20-poly1305 always, AES-GCM and AES-CTR (CTR is also what makes the
+# HMACs real: without CTR or CBC they compile to stubs), DH (group exchange,
+# groups 14, 16 and 18), ECDH on the NIST curves, ML-KEM768 with x25519, ECDSA and
+# RSA keys, encrypted private keys, and SHA-1, which only a server's "Allow
+# legacy algorithms" setting adds. A patched copy: vendor/russh (batch 7).
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring", "flate2",
+    "cipher-aes-ctr", "cipher-aes-gcm",
+    "kex-dh", "kex-ecdh", "kex-mlkem",
+    "key-ecdsa", "key-rsa", "key-encryption",
+    "hash-sha1",
+] }
 tokio-socks = "0.5"
 async-http-proxy = { version = "1.2", features = ["runtime-tokio"] }
 russh-sftp = "3.0"
@@ -148,12 +161,16 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Real profiles compress ~50-70% (lots of repeated SQL+JSON structure), so
 # the on-disk vault shrinks correspondingly.
 zstd = { version = "0.13", default-features = false }
-# Zeroize-on-drop wrappers for the master vault key and the decompressed
-# SQLite plaintext. Without this, secrets stay in the heap until allocator
-# reuse — long enough for a swap file / crash dump to capture them. We
-# wrap only the things that survive past one function call; transient
-# String/Vec passed as args to argon2/aes-gcm are zeroized internally by
-# those crates.
+# Zeroize-on-drop wrappers. Solanum's own copies are wiped: the master vault
+# key, Argon2's memory, the AES round keys (the `zeroize` features above), the
+# decrypted body, the compressed image (the plaintext: zstd is lossless) and
+# the decompressed one until SQLite takes it over, and a serialised copy of a
+# new profile. Not wiped (memory Solanum does not manage): zstd's context while
+# it works and SQLite's heap (the open database itself, freed at lock), C
+# memory both; on x86 and x86_64 the GHASH key the cipher keeps (derived from
+# the vault key, not the key: polyval 0.6's autodetect backend has no Drop);
+# and stack copies the compiler leaves when values move (best effort). BACKLOG
+# item 30.
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 
 # ---------------------------------------------------------------------------
@@ -181,37 +198,52 @@ portable-pty = "0.9.0"
 # no system library is added to the build or the AppImage. MPL-2.0.
 serialport = { version = "4.10", default-features = false }
 # RDP (rdp.rs): Devolutions' IronRDP, pure Rust, MIT OR Apache-2.0, used as
-# its individual crates (the `ironrdp` meta crate lags behind them). TLS on
-# ring through `rustls-ring`: IronRDP's plain `rustls` feature means aws-lc,
-# which Solanum does not build (cmake/NASM on Windows and Android). No
-# network client is enabled: Kerberos lookups are refused (rdp::NoNetwork).
-ironrdp-connector = "0.12"
+# its individual crates (the `ironrdp` meta crate lags behind them). No
+# network client is enabled: Kerberos lookups are refused (rdp::NoNetwork),
+# and the login asks for NTLM alone (`CredsspAuth::Ntlm`), so sspi never looks
+# for a KDC (a DNS lookup on Windows and macOS, outside NoNetwork).
+ironrdp-connector = "0.14"
 ironrdp-core = "0.3"
-ironrdp-dvc = "0.10"
-ironrdp-displaycontrol = "0.10"
-ironrdp-session = "0.13"
-ironrdp-graphics = "0.11"
-ironrdp-pdu = "0.11"
-ironrdp-input = "0.9"
-ironrdp-tokio = "0.12"
-ironrdp-tls = { version = "0.3", default-features = false, features = ["rustls-ring"] }
+ironrdp-dvc = "0.11"
+ironrdp-displaycontrol = "0.12"
+ironrdp-session = "0.15"
+ironrdp-graphics = "0.12"
+ironrdp-pdu = "0.12"
+ironrdp-input = "0.10"
+ironrdp-tokio = "0.14"
+# RDP's TLS (rdp.rs `tls_upgrade`): Solanum's own rustls client on ring, whose
+# verifier checks the handshake's signature and leaves the certificate to the
+# pin that follows (`check_certificate`). ironrdp-tls's accept-any mode checked
+# no signature, so a copied certificate passed the pin (batch 7). The features
+# are those already built: rustls' and tokio-rustls' defaults would add aws-lc
+# (cmake/NASM on Windows and Android).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 # The session's clipboard (rdp_clipboard.rs): the channel, and Windows'
 # bitmap format to and from PNG. `png` is the version `image` already builds.
-ironrdp-cliprdr = "0.9"
+ironrdp-cliprdr = "0.10"
 ironrdp-cliprdr-format = "0.3"
 png = "0.18"
 # The session's sound (rdp_sound.rs): plain PCM only, played by the window.
-ironrdp-rdpsnd = "0.11"
+ironrdp-rdpsnd = "0.12"
 # The shared folder (rdp_drive.rs): drive redirection and IronRDP's native
 # backends (nix on Linux and macOS, the windows crate on Windows, versions
 # already built for other crates), behind Solanum's read-only wrapper.
-ironrdp-rdpdr = "0.9"
-ironrdp-rdpdr-native = "0.9"
-ironrdp-svc = "0.10"
+ironrdp-rdpdr = "0.10"
+ironrdp-rdpdr-native = "0.10"
+ironrdp-svc = "0.11"
 # Files in the RDP clipboard (rdp_files.rs): the clipboard plugin reads and
 # writes text and pictures only; arboard, which it is built on (same version
 # and features), also reads and writes lists of files.
 arboard = { version = "3.6", features = ["wayland-data-control"] }
+
+# Android only: tauri-plugin-opener, through which About's links reach the
+# system (Intent.ACTION_VIEW); desktop opens URLs itself
+# (`child_env::open_detached`). On desktop the plugin brought nothing Solanum
+# used but zbus and its async runtime into the Linux build (A-007).
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-opener = "2"
 
 # Linux only: the native "Open this file?" / "Start a local shell?"
 # confirmation (open_guard.rs) is a GTK dialog, modal to the app window, with
@@ -221,15 +253,37 @@ arboard = { version = "3.6", features = ["wayland-data-control"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 
-# IronRDP's session crate as published (0.13.0) with Solanum's bounds on what a
+# Tests only: tokio's paused clock (`start_paused`), so a test of a time bound
+# does not depend on how loaded the machine is (A-010). Adds no crate.
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+# Tests only: an RSA 1024 key signing a TLS handshake, which ring will not
+# load, to show Solanum refuses it. Both are already built with these features.
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+# rsa 0.10 signs with sha2 0.11; Solanum itself uses 0.10.
+sha2_v011 = { package = "sha2", version = "0.11" }
+
+# IronRDP's session crate as published (0.15.0) with Solanum's bounds on what a
 # server sends: pointers no larger and in no more cache slots than advertised,
 # fragmented updates no larger than advertised (1.1.0 audit, D-001 review). The
 # copy and its patch: vendor/ironrdp-session (SOLANUM-PATCH.md). Drop it when
 # IronRDP has the same checks.
-# IronRDP's device redirection crate as published (0.9.0), announcing a shared
-# folder's name as Windows reads it (single bytes, not UTF-16, which Windows
-# showed as the first letter: `\\tsclient\s`). The copy and its patch:
-# vendor/ironrdp-rdpdr (SOLANUM-PATCH.md). Drop it when IronRDP sends it so.
+# IronRDP's PDU crate as published (0.12.0), with licensing taking xrdp 0.9's
+# fixed licensing key (512 bits declared, 511 real), which 0.12 refuses since it
+# reads that key correctly. The copy and its patch: vendor/ironrdp-pdu
+# (SOLANUM-PATCH.md). Drop it when IronRDP takes that key (its PR #2910).
+# russh as published (0.67.1), with what a channel keeps bounded: a dropped
+# reader frees what it left unread, a server CLOSE answering a channel Solanum
+# closed first forgets that channel's record, and a run of waiting data holds
+# at most 1,024 changes of kind (batch 7). The copy and its patch:
+# vendor/russh (SOLANUM-PATCH.md).
+# russh-sftp as published (3.0.1), with access to its raw session (a folder
+# listing with Solanum's limits instead of `read_dir`, which keeps everything a
+# server sends: A-002) and whether the session has ended. The copy and its
+# patch: vendor/russh-sftp (SOLANUM-PATCH.md). scripts/vendored-lockfile.mjs
+# keeps every vendored crate in the dependency audit.
 [patch.crates-io]
+ironrdp-pdu = { path = "vendor/ironrdp-pdu" }
 ironrdp-session = { path = "vendor/ironrdp-session" }
-ironrdp-rdpdr = { path = "vendor/ironrdp-rdpdr" }
+russh = { path = "vendor/russh" }
+russh-sftp = { path = "vendor/russh-sftp" }

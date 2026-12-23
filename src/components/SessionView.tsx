@@ -601,7 +601,7 @@ const SessionViewImpl = ({ session, onClose, addLog, onStatusChange, chromeless 
   // so a session/tunnel comes back by itself once a flaky link (laptop sleep,
   // mobile-hotspot dropout) returns. The wait doubles from 5 s up to 60 s,
   // with jitter, so a long outage does not hammer the server (each attempt
-  // can mean a key signature, see RUSTSEC-2023-0071 in SECURITY.md).
+  // can mean a key signature).
   // Retrying stops when the backend says it would not help (`retry: false`,
   // F-030): a refused or unanswered host-key prompt, a refused login, a
   // setting problem. A changed-key prompt re-shown every few seconds would

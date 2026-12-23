@@ -19,17 +19,9 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
+import { filterPlatformArgs } from "./ship-targets.mjs";
 
 const OUTPUT = "THIRD-PARTY-LICENSES.txt";
-
-// What ships. A crate only some other platform needs is left out.
-const TARGETS = [
-  "x86_64-unknown-linux-gnu",
-  "x86_64-pc-windows-msvc",
-  "aarch64-apple-darwin",
-  "aarch64-linux-android",
-  "armv7-linux-androideabi",
-];
 
 // Development dependencies whose output ends up in the bundle all the same:
 // Tailwind's base stylesheet and Vite's module-loading helper.
@@ -129,8 +121,8 @@ class Texts {
 function loadMetadata() {
   const saved = option("--metadata");
   if (saved) return JSON.parse(readFileSync(saved, "utf8"));
-  const args = ["metadata", "--locked", "--format-version", "1"];
-  for (const target of TARGETS) args.push("--filter-platform", target);
+  // What ships (scripts/ship-targets.mjs): a crate only some other platform needs is left out.
+  const args = ["metadata", "--locked", "--format-version", "1", ...filterPlatformArgs()];
   try {
     const out = execFileSync("cargo", args, {
       cwd: join(root, "src-tauri"),

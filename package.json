@@ -1,6 +1,6 @@
 {
   "name": "solanum",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "license": "GPL-3.0-only",
   "type": "module",
   "engines": {
@@ -14,6 +14,7 @@
     "licenses": "node scripts/generate-licenses.mjs",
     "check:licenses": "node scripts/generate-licenses.mjs --check",
     "test:util": "node scripts/test-util.mjs",
+    "audit:cargo": "node scripts/audit-cargo.mjs",
     "build": "tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
@@ -46,6 +47,6 @@
     "postcss": "^8.5.32",
     "tailwindcss": "^3.4.0",
     "typescript": "^5.0.0",
-    "vite": "^7.3.7"
+    "vite": "^7.3.8"
   }
 }

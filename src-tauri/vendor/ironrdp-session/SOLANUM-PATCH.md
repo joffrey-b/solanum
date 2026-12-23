@@ -1,6 +1,6 @@
-# Solanum's patch of ironrdp-session 0.13.0
+# Solanum's patch of ironrdp-session 0.15.0
 
-This folder is `ironrdp-session` 0.13.0 as published on crates.io (IronRDP commit `0bd400f97fe01ef417e94aab846af84474ad88fb`, `crates/ironrdp-session`; MIT OR Apache-2.0, `LICENSE-MIT` and `LICENSE-APACHE` here), used through `[patch.crates-io]` in `src-tauri/Cargo.toml`, with one file changed: `src/fast_path.rs`. Its `Cargo.lock` and `.cargo-ok` (registry files) are left out; nothing else differs (`diff -r` against `~/.cargo/registry/src/*/ironrdp-session-0.13.0`).
+This folder is `ironrdp-session` 0.15.0 as published on crates.io (IronRDP commit `bad024fc85ceea976df492a11354a52530139c21`, `crates/ironrdp-session`; MIT OR Apache-2.0, `LICENSE-MIT` and `LICENSE-APACHE` here), used through `[patch.crates-io]` in `src-tauri/Cargo.toml`, with one file changed: `src/fast_path.rs`. Its `Cargo.lock` and `.cargo-ok` (registry files) are left out; nothing else differs (`diff -r` against `~/.cargo/registry/src/*/ironrdp-session-0.15.0`). Carried over from 0.13.0 in batch 7 (2026-12-23): 0.15 still bounds neither (`process_pointer_update`, `CompleteData::append_data`).
 
 ## Why (1.1.0 audit, D-001 and its independent review)
 
@@ -12,7 +12,7 @@ IronRDP decodes and caches the pointer images a server sends, and joins fast-pat
 
 ## What changes
 
-- `process_pointer_update`: a color, new or large pointer wider or higher than 384 px (the large pointers the connector advertises), or any pointer update naming a cache slot at or past 32, is ignored before it is decoded or cached, as a pointer that fails to decode is: the default pointer is shown and a warning logged.
+- `process_pointer_update`: a color, new or large pointer wider or higher than 384 px (the large pointers the connector advertises), or any pointer update naming a cache slot at or past 32, is ignored before it is decoded or cached, as a pointer that fails to decode is (`fallback_after_pointer_decode_failure`, since 0.15): that slot's cached pointer is forgotten, a software-drawn pointer hidden, the default pointer shown and a warning logged.
 - `CompleteData`: a first fragment, or a fragment that would take the update past 8 MiB, ends the update with an error (`reason_err!`), which ends the session (Solanum reports it as `Failed`: `rdp::session::unreadable`).
 
 Solanum's test: `rdp::session::tests::what_ironrdp_decodes_for_the_server_is_bounded` (a real `ActiveStage` fed encoded fast-path frames: 32 px and 384 px pointers shown; 385 px and slot 32 not; a fragmented update refused past 8 MiB). It fails on the published crate.
@@ -20,19 +20,19 @@ Solanum's test: `rdp::session::tests::what_ironrdp_decodes_for_the_server_is_bou
 ## Keeping it
 
 - On an IronRDP update, take the new published `ironrdp-session`, copy it here as this one was (`cp -r ~/.cargo/registry/src/*/ironrdp-session-<version> vendor/ironrdp-session`, then remove `Cargo.lock` and `.cargo-ok`), apply the diff below again if IronRDP has not made the same checks, re-lock with `cargo metadata --offline`, run the test above and the RDP live tests, and `npm run licenses`.
+- `SOLANUM-FILES.sha256` lists every file with its SHA-256, the patched one marked; `scripts/vendored-files.mjs` (run by `npm run test:util`) refuses any other change, and compares every unmarked file with the published crate where Cargo's registry holds it. After carrying the patch over, run `node scripts/vendored-files.mjs --write`. The dependency audit judges this copy as the published version (`npm run audit:cargo`, through `scripts/vendored-lockfile.mjs`).
 - When IronRDP bounds these itself, drop the folder and the `[patch.crates-io]` entry.
 - Offered upstream: to do (the owner's call; `audit/BACKLOG.md`).
 
 ## The diff
 
 ```diff
-diff --git aironrdp-session-0.13.0/src/fast_path.rs bvendor/ironrdp-session/src/fast_path.rs
-index b55bd8e..27f5640 100644
---- aironrdp-session-0.13.0/src/fast_path.rs
-+++ bvendor/ironrdp-session/src/fast_path.rs
-@@ -21,6 +21,18 @@ use crate::palette::Palette;
+diff --git a/ironrdp-session-0.15.0/src/fast_path.rs b/vendor/ironrdp-session/src/fast_path.rs
+--- a/ironrdp-session-0.15.0/src/fast_path.rs
++++ b/vendor/ironrdp-session/src/fast_path.rs
+@@ -23,6 +23,18 @@
  use crate::pointer::PointerCache;
- #[cfg(feature = "qoiz")]
+ #[cfg(any(feature = "qoiz-zrip", feature = "qoiz-zstd"))]
  use crate::qoiz;
 +
 +// Solanum's patch (vendor/ironrdp-session/SOLANUM-PATCH.md): what a server sends
@@ -49,14 +49,16 @@ index b55bd8e..27f5640 100644
  use crate::{SessionError, SessionErrorExt as _, SessionErrorKind, SessionResult, reason_err, rfx};
  
  /// A bounded category for a failed Fast-Path bulk decompression operation.
-@@ -547,6 +559,23 @@ impl Processor {
+@@ -590,6 +602,34 @@
              return Ok(processor_updates);
          }
  
 +        // Solanum's patch: a pointer larger than advertised, or in a cache slot
 +        // past those advertised, is ignored before it is decoded (which takes
 +        // width x height x 4 bytes) or cached (the cache keeps any slot it is
-+        // given).
++        // given), as a pointer that fails to decode is
++        // (`fallback_after_pointer_decode_failure`): that slot forgotten, the
++        // default pointer shown.
 +        let (slot, size) = match &update {
 +            PointerUpdateData::Color(p) => (Some(p.cache_index), Some((p.width, p.height))),
 +            PointerUpdateData::New(p) => (Some(p.color_pointer.cache_index), Some((p.color_pointer.width, p.color_pointer.height))),
@@ -66,6 +68,15 @@ index b55bd8e..27f5640 100644
 +        };
 +        if slot.is_some_and(|s| s >= POINTER_CACHE_SLOTS) || size.is_some_and(|(w, h)| w > MAX_POINTER_SIZE || h > MAX_POINTER_SIZE) {
 +            warn!(?slot, ?size, "Ignoring a pointer beyond the advertised size or cache");
++            if let Some(slot) = slot {
++                let _ = self.pointer_cache.remove(usize::from(slot));
++            }
++            if self.pointer_software_rendering && !self.use_system_pointer {
++                self.use_system_pointer = true;
++                if let Some(rect) = image.hide_pointer()? {
++                    processor_updates.push(UpdateKind::Region(rect));
++                }
++            }
 +            processor_updates.push(UpdateKind::PointerDefault);
 +            return Ok(processor_updates);
 +        }
@@ -73,7 +84,7 @@ index b55bd8e..27f5640 100644
          let bitmap_target = if self.pointer_software_rendering {
              PointerBitmapTarget::Software
          } else {
-@@ -964,6 +993,9 @@ impl CompleteData {
+@@ -1081,6 +1121,9 @@
              Fragmentation::First => {
                  self.check_data_is_empty();
  
@@ -83,7 +94,7 @@ index b55bd8e..27f5640 100644
                  self.fragmented_data = Some(FragmentedUpdate {
                      data: data.to_vec(),
                      attributes,
-@@ -1005,6 +1037,13 @@ impl CompleteData {
+@@ -1122,6 +1165,13 @@
                  return Err(reason_err!("FastPath", "inconsistent fragmented update metadata"));
              }
  

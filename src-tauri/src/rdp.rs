@@ -1231,7 +1231,7 @@ pub(crate) use session::{run, Session};
 #[cfg(not(target_os = "android"))]
 mod session {
     use super::*;
-    use ironrdp_connector::{self as connector, BitmapConfig, ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize};
+    use ironrdp_connector::{self as connector, AudioPlaybackMode, BitmapConfig, ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize};
     use ironrdp_graphics::image_processing::PixelFormat;
     use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
     use ironrdp_pdu::rdp::capability_sets::{client_codecs_capabilities, MajorPlatformType, RailSupportLevel};
@@ -1346,7 +1346,7 @@ mod session {
     /// for as long as the system's own timeouts (D-007).
     const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    type Writer = ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<ironrdp_tls::TlsStream<Stream>>>;
+    type Writer = ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<Stream>>>;
 
     /// Sends a frame, within `WRITE_TIMEOUT`.
     async fn send(writer: &mut Writer, frame: &[u8]) -> Result<(), Ended> {
@@ -1379,6 +1379,9 @@ mod session {
         (DesktopSize { width, height }, Some(ClientMonitorData { monitors }))
     }
 
+    // `enable_audio_playback` is deprecated for `audio_playback_mode`, which
+    // wins; both are set to the same thing until IronRDP drops the field.
+    #[allow(deprecated)]
     fn config(login: &RdpLogin, password: &str, settings: &RdpSettings, display: Display, extra: &[ExtraMonitor]) -> Result<connector::Config, Ended> {
         let (performance_flags, connection_type) = performance_flags(settings.performance);
         let scaled = display.scale > 100;
@@ -1415,6 +1418,10 @@ mod session {
                 lossy_compression: true,
                 color_depth: 32,
                 codecs: client_codecs_capabilities(&[]).map_err(|e| Ended::new(EndKind::Failed, e))?,
+                // Off, as before 0.14: on, the server could send the drawing
+                // orders (SaveBitmap, polygons, ellipses, Cache Bitmap
+                // Revision 3), each a decoder of its own.
+                drawing_orders: false,
             }),
             dig_product_id: String::new(),
             client_dir: String::new(),
@@ -1435,16 +1442,144 @@ mod session {
             autologon: true,
             // Played here (`rdp_sound`); otherwise the server plays nothing.
             enable_audio_playback: settings.sound,
+            audio_playback_mode: Some(if settings.sound { AudioPlaybackMode::Client } else { AudioPlaybackMode::Disabled }),
+            redirect_multiple_audio_devices: false,
             enable_audio_capture: false,
             performance_flags,
             license_cache: None,
             timezone_info: TimezoneInfo::default(),
+            // No time-zone key name: it would tell the server this computer's
+            // time-zone setting.
+            dynamic_time_zone: None,
+            // What IronRDP announced before 0.13 made it a setting.
+            rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
             compression_type: Some(CompressionType::K64),
             enable_server_pointer: true,
             // RGBA pointers, not premultiplied: what a CSS cursor takes.
             pointer_software_rendering: false,
             multitransport_flags: None,
         })
+    }
+
+    /// The largest message the server may send on the static channel that
+    /// carries the dynamic ones (`drdynvc`): past it the channel fails, and
+    /// with it the session. A dynamic channel PDU is at most 1,600 bytes
+    /// (MS-RDPEDYC 2.2.3.1), and a dynamic channel's own messages are
+    /// gathered from them separately (IronRDP's 64 MiB per message).
+    pub(crate) const DRDYNVC_MAX_MESSAGE: usize = 64 * 1024;
+
+    /// The dynamic channels' carrier, bounded (`DRDYNVC_MAX_MESSAGE`).
+    pub(crate) fn drdynvc() -> ironrdp_dvc::DrdynvcClient {
+        ironrdp_dvc::DrdynvcClient::new().with_max_transport_message_size(DRDYNVC_MAX_MESSAGE)
+    }
+
+    /// The TLS client for an RDP server. It checks that the server signed
+    /// the handshake with its certificate's key (`PinnedAfter`) and leaves
+    /// the certificate itself to `check_certificate`, the pin against the one
+    /// trusted for this server. It keeps no session to resume and logs no
+    /// keys, whatever `SSLKEYLOGFILE` says. TLS 1.2 and 1.3, on ring.
+    ///
+    /// Before batch 7 this was ironrdp-tls's accept-any mode, which checked
+    /// no signature either: someone in the middle showing the server's own
+    /// (public) certificate passed the pin.
+    pub(crate) fn tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+        #[expect(deprecated, reason = "rustls deprecates ring's provider (no post-quantum key exchange); Solanum builds no aws-lc (cmake/NASM on Windows and Android)")]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinnedAfter { algorithms }))
+            .with_no_client_auth();
+        config.resumption = rustls::client::Resumption::disabled();
+        Ok(config)
+    }
+
+    /// Any certificate, pinned after the handshake (`check_certificate`),
+    /// but the handshake's signatures checked against it, with ring's
+    /// algorithms: RSA of 2048 to 8192 bits, ECDSA on P-256 and P-384,
+    /// Ed25519. A server whose key is another kind is refused (`tls_error`).
+    #[derive(Debug)]
+    struct PinnedAfter {
+        algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+    }
+
+    impl rustls::client::danger::ServerCertVerifier for PinnedAfter {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.algorithms.supported_schemes()
+        }
+    }
+
+    /// TLS over `stream` for `host` (SNI for a name, none for an address, as
+    /// before), and the certificate the server proved it holds the key of
+    /// (DER).
+    pub(crate) async fn tls_upgrade<S>(stream: S, host: &str) -> std::io::Result<(tokio_rustls::client::TlsStream<S>, Vec<u8>)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let config = Arc::new(tls_config().map_err(std::io::Error::other)?);
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(std::io::Error::other)?;
+        let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await?;
+        tls.flush().await?;
+        let der = tls
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .map(|c| c.to_vec())
+            .ok_or_else(|| std::io::Error::other("the server sent no certificate"))?;
+        Ok((tls, der))
+    }
+
+    /// Why the TLS handshake failed, in words: a signature that does not
+    /// match the certificate, or a certificate or key Solanum cannot check it
+    /// with (webpki reads the certificate: X.509 v3 only), gets its own; so
+    /// does a server with only TLS 1.0 or 1.1. Failed either way: trying
+    /// again by itself would not help.
+    pub(crate) fn tls_error(e: std::io::Error) -> Ended {
+        use rustls::{Error as E, PeerIncompatible as Incompatible, PeerMisbehaved as Misbehaved};
+        let rustls_error = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        match rustls_error {
+            Some(E::InvalidCertificate(_) | E::PeerMisbehaved(Misbehaved::SignedHandshakeWithUnadvertisedSigScheme) | E::PeerIncompatible(Incompatible::NoSignatureSchemesInCommon)) => Ended::new(
+                EndKind::Failed,
+                format!("The server's TLS handshake does not prove it holds its certificate's key, or its certificate is not one Solanum can check that with: an X.509 v3 certificate with an RSA key of 2048 to 8192 bits, an ECDSA key on P-256 or P-384, or an Ed25519 key ({e})."),
+            ),
+            Some(E::PeerIncompatible(Incompatible::ServerDoesNotSupportTls12Or13)) => Ended::new(
+                EndKind::Failed,
+                "The server offers only TLS 1.0 or 1.1; Solanum needs TLS 1.2 or later (Windows Server 2012 and later have it).",
+            ),
+            _ => Ended::new(EndKind::Failed, format!("The TLS handshake failed ({e}).")),
+        }
     }
 
     fn tcp_error(host: &str, port: u16, e: crate::ssh_connect::TcpConnectError) -> Ended {
@@ -1568,14 +1703,17 @@ mod session {
     /// rustc cannot prove the session's future `Send` with one.)
     pub(crate) enum Stream {
         Tcp(tokio::net::TcpStream),
-        Pipe(tokio::io::DuplexStream),
+        /// The pipe, and the sender whose drop tells `bridge` the session is
+        /// over (A-018: a jump host holding its channel could keep both
+        /// copies waiting otherwise).
+        Pipe(tokio::io::DuplexStream, #[expect(dead_code, reason = "kept to be dropped with the stream")] tokio::sync::oneshot::Sender<()>),
     }
 
     impl tokio::io::AsyncRead for Stream {
         fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
             match self.get_mut() {
                 Stream::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
-                Stream::Pipe(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+                Stream::Pipe(s, _) => std::pin::Pin::new(s).poll_read(cx, buf),
             }
         }
     }
@@ -1584,19 +1722,19 @@ mod session {
         fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
             match self.get_mut() {
                 Stream::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
-                Stream::Pipe(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+                Stream::Pipe(s, _) => std::pin::Pin::new(s).poll_write(cx, buf),
             }
         }
         fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             match self.get_mut() {
                 Stream::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
-                Stream::Pipe(s) => std::pin::Pin::new(s).poll_flush(cx),
+                Stream::Pipe(s, _) => std::pin::Pin::new(s).poll_flush(cx),
             }
         }
         fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
             match self.get_mut() {
                 Stream::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-                Stream::Pipe(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+                Stream::Pipe(s, _) => std::pin::Pin::new(s).poll_shutdown(cx),
             }
         }
     }
@@ -1607,17 +1745,24 @@ mod session {
     const PIPE_BYTES: usize = 256 << 10;
 
     /// Copies between a jump host's channel and the session's pipe until
-    /// either ends, then closes the SSH connection: the session dropping its
-    /// end (Disconnect, a lock) ends it too.
-    async fn bridge(channel: russh::ChannelStream<russh::client::Msg>, pipe: tokio::io::DuplexStream, link: crate::monitor::Link) {
+    /// either ends or the session is over (`ended`: its `Stream` dropped:
+    /// Disconnect, a lock), then runs `close` (the jump host's goodbye, then
+    /// its transport's end). A copy can wait for ever on a jump host that
+    /// holds its channel, so the session's end is waited for too (A-018).
+    async fn bridge<C, F>(channel: C, pipe: tokio::io::DuplexStream, ended: tokio::sync::oneshot::Receiver<()>, close: F)
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite,
+        F: std::future::Future<Output = ()>,
+    {
         let (mut from_server, mut to_server) = tokio::io::split(channel);
         let (mut from_session, mut to_session) = tokio::io::split(pipe);
         tokio::select! {
             _ = tokio::io::copy(&mut from_server, &mut to_session) => {}
             _ = tokio::io::copy(&mut from_session, &mut to_server) => {}
+            _ = ended => {}
         }
         drop((from_server, to_server, from_session, to_session));
-        link.close().await;
+        close.await;
     }
 
     fn jump_error(e: crate::monitor::ConnectError) -> Ended {
@@ -1638,9 +1783,10 @@ mod session {
         (s.sink)(wire::text(wire::LOG, wire::LOG_INFO, &format!("Through the jump host {}:{}…", crate::open_guard::visible_text(&hop.host), hop.port)));
         let (link, channel) = crate::monitor::stream_through(&s.db, hop, host, port, JUMP_TIMEOUT).await.map_err(jump_error)?;
         let (ours, theirs) = tokio::io::duplex(PIPE_BYTES);
-        tokio::spawn(bridge(channel, theirs, link));
+        let (session_end, ended) = tokio::sync::oneshot::channel();
+        tokio::spawn(bridge(channel, theirs, ended, link.close()));
         // What the server is told about the client: the channel's origin.
-        Ok((Stream::Pipe(ours), std::net::SocketAddr::from(([127, 0, 0, 1], 0))))
+        Ok((Stream::Pipe(ours, session_end), std::net::SocketAddr::from(([127, 0, 0, 1], 0))))
     }
 
     async fn within<T, E>(limit: Duration, what: &str, f: impl std::future::Future<Output = Result<T, E>>) -> Result<Result<T, E>, Ended> {
@@ -1692,7 +1838,7 @@ mod session {
         let mut framed = ironrdp_tokio::TokioFramed::new(stream);
         // The display control channel lets a desktop that fits the tab follow
         // it (Windows 8.1 and Server 2012 R2 on, recent xrdp).
-        let mut channels = ironrdp_dvc::DrdynvcClient::new()
+        let mut channels = drdynvc()
             .with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new())));
         // Windows 8 and later send sound over this dynamic channel when the
         // client offers it, and over the static one below only otherwise.
@@ -1735,22 +1881,14 @@ mod session {
             .map_err(|e| negotiation_error(e, s.settings.nla))?;
 
         let (initial, leftover) = framed.into_inner();
-        // Any certificate passes TLS here: it is checked right below against
-        // the one trusted for this server, before anything is sent.
-        let (tls, cert) = within(
-            HANDSHAKE_TIMEOUT,
-            "the TLS handshake",
-            ironrdp_tls::upgrade_with_certificate_validation(initial, &host, ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate),
-        )
-        .await?
-        .map_err(|e| Ended::new(EndKind::Failed, format!("The TLS handshake failed ({e}).")))?;
-        let der = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .map(|c| c.to_vec())
-            .ok_or_else(|| Ended::new(EndKind::Failed, "The server sent no certificate."))?;
+        // The handshake proves the server holds its certificate's key; the
+        // certificate is checked right below against the one trusted for this
+        // server, before anything is sent (`tls_upgrade`).
+        let (tls, der) = within(HANDSHAKE_TIMEOUT, "the TLS handshake", tls_upgrade(initial, &host)).await?.map_err(tls_error)?;
+        let cert = {
+            use x509_cert::der::Decode as _;
+            x509_cert::Certificate::from_der(&der).map_err(|e| Ended::new(EndKind::Failed, format!("The server's certificate could not be read ({e}).")))?
+        };
         let subject = cert.tbs_certificate().subject().to_string();
         check_certificate(
             &CertCheck { host: &host, port, db: &s.db, fp_txs: &s.fp_txs, sink: &s.sink, epoch: &s.epoch, timeout: s.prompt_timeout },
@@ -1759,19 +1897,65 @@ mod session {
         )
         .await?;
 
-        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut conn);
+        let _upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut conn);
         let mut framed = ironrdp_tokio::TokioFramed::new_with_leftover(tls, leftover);
-        let key = ironrdp_tls::extract_tls_server_public_key(&cert)
+        // The key CredSSP binds to: the certificate's public key bits.
+        let key = cert
+            .tbs_certificate()
+            .subject_public_key_info()
+            .subject_public_key
+            .as_bytes()
             .ok_or_else(|| Ended::new(EndKind::Failed, "The server's certificate holds no usable public key."))?
             .to_owned();
         log(wire::LOG_INFO, &format!("Logging in as {}…", crate::open_guard::visible_text(&shown_user)));
-        let outcome = within(
-            LOGIN_TIMEOUT,
-            "the login",
-            ironrdp_tokio::connect_finalize(upgraded, conn, &mut framed, &mut NoNetwork, connector::ServerName::new(host.clone()), key, None),
-        )
-        .await?
-        .map_err(login_error)?;
+        // The rest of the login as `ironrdp_tokio::connect_finalize` does it,
+        // written out: its future in IronRDP 0.14 holds an async closure (the
+        // multitransport handler), whose `Send` rustc cannot prove for every
+        // lifetime ("not general enough"), and the CredSSP step is chosen here.
+        // On an IronRDP update, compare with `finalize_with_multitransport`.
+        let login = async {
+            // NLA with NTLM alone, chosen here rather than left to IronRDP
+            // (`connect_finalize` maps no Kerberos config to NTLM): through
+            // Negotiate, sspi looks for a KDC itself, which on Windows and
+            // macOS is a DNS lookup that NoNetwork does not see. Without NLA
+            // (a server that took TLS) the connector has no CredSSP step.
+            if conn.should_perform_credssp() {
+                let (sequence, request) = connector::credssp::CredsspSequence::init_for_connector(
+                    &conn,
+                    connector::ServerName::new(host.clone()),
+                    key.clone(),
+                    connector::credssp::CredsspAuth::Ntlm,
+                )?;
+                let mut buf = ironrdp_core::WriteBuf::new();
+                let sequence = ironrdp_tokio::perform_credssp_with_context(&mut framed, &mut NoNetwork, &mut buf, sequence, request).await?;
+                conn.complete_credssp(sequence)?;
+            }
+            // Then connection finalization (`connect_finalize`'s loop).
+            let mut buf = ironrdp_core::WriteBuf::new();
+            loop {
+                // Solanum opens no UDP transport: refused, as connect_finalize's
+                // own handler does, and the session stays on TCP.
+                if conn.should_perform_multitransport() {
+                    ironrdp_tokio::complete_multitransport(
+                        &mut conn,
+                        &mut framed,
+                        connector::MultitransportResult::Failure(ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT),
+                    )
+                    .await?;
+                    continue;
+                }
+                ironrdp_tokio::single_sequence_step(&mut framed, &mut conn, &mut buf).await?;
+                if let Some(outcome) = conn.state.take_outcome() {
+                    break Ok::<_, connector::ConnectorError>(outcome);
+                }
+            }
+        };
+        let outcome = within(LOGIN_TIMEOUT, "the login", Box::pin(login)).await?.map_err(login_error)?;
+        // The connector holds the password (its `Config`), and so does this
+        // copy: neither for the session's life (`Session` keeps its own, to
+        // log in again after a lost connection).
+        drop(conn);
+        drop(password);
         let result = match outcome {
             connector::ConnectionOutcome::Connected(r) => r,
             connector::ConnectionOutcome::Redirected(_) => {
@@ -1816,7 +2000,7 @@ mod session {
         (release_all, ops)
     }
 
-    type Upgraded = ironrdp_tokio::TokioFramed<ironrdp_tls::TlsStream<Stream>>;
+    type Upgraded = ironrdp_tokio::TokioFramed<tokio_rustls::client::TlsStream<Stream>>;
 
     /// Runs `f` on the clipboard channel and returns the frames it makes. A
     /// clipboard failure is logged; it never ends the session.
@@ -2507,7 +2691,7 @@ mod session {
     }
 
     /// Sends the goodbye, a second at most.
-    async fn say_goodbye(frames: Vec<Vec<u8>>, writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<ironrdp_tls::TlsStream<Stream>>>) {
+    async fn say_goodbye(frames: Vec<Vec<u8>>, writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<Stream>>>) {
         for f in frames {
             let _ = tokio::time::timeout(Duration::from_secs(1), writer.write_all(&f)).await;
         }
@@ -2516,8 +2700,8 @@ mod session {
     /// The Deactivation-Reactivation Sequence: the server starts the session
     /// over (a new desktop size, a reconnect on its side). Returns the size.
     async fn reactivate(
-        reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<ironrdp_tls::TlsStream<Stream>>>,
-        writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<ironrdp_tls::TlsStream<Stream>>>,
+        reader: &mut ironrdp_tokio::TokioFramed<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<Stream>>>,
+        writer: &mut ironrdp_tokio::TokioFramed<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<Stream>>>,
         stage: &mut ActiveStage,
         activation: &connector::connection_activation::ConnectionActivationFactory,
     ) -> Result<(u16, u16), Ended> {
@@ -2559,6 +2743,29 @@ mod session {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// A-018: the bridge ends when the session is over, even while a jump
+        /// host that holds its channel keeps both copies waiting, and then
+        /// closes its connection.
+        #[tokio::test]
+        async fn the_bridge_ends_with_its_session_even_when_the_jump_host_holds_its_channel() {
+            use tokio::io::AsyncWriteExt;
+            // The jump host's channel: a tiny pipe whose far end never reads.
+            let (channel, _held) = tokio::io::duplex(16);
+            let (mut ours, theirs) = tokio::io::duplex(PIPE_BYTES);
+            let (session_end, ended) = tokio::sync::oneshot::channel();
+            let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c = std::sync::Arc::clone(&closed);
+            let bridging = tokio::spawn(bridge(channel, theirs, ended, async move { c.store(true, std::sync::atomic::Ordering::SeqCst) }));
+            // More than the channel takes: the copy towards it waits on a write.
+            ours.write_all(&[0u8; 4096]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!bridging.is_finished(), "both copies wait");
+            drop(ours);
+            drop(session_end);
+            tokio::time::timeout(Duration::from_secs(2), bridging).await.expect("the bridge ends with the session").unwrap();
+            assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "and closes its connection");
+        }
 
         #[test]
         fn input_is_kept_on_the_desktop_and_bad_keys_are_dropped() {
@@ -2662,6 +2869,357 @@ mod session {
             };
             assert!(refused, "joined {fed} bytes of one update without end");
             assert!(fed <= 8 << 20, "refused only past 8 MB, at {fed}");
+        }
+
+        /// A rustls server for `tls_upgrade` to talk to, presenting `cert` and
+        /// signing the handshake with `key` (which `CertifiedKey` does not
+        /// check against the certificate: the wrong-key case).
+        async fn serve_tls(cert: &[u8], key: Arc<dyn rustls::sign::SigningKey>, version: &'static rustls::SupportedProtocolVersion) -> std::io::Result<Vec<u8>> {
+            #[derive(Debug)]
+            struct Presenting(Arc<rustls::sign::CertifiedKey>);
+            impl rustls::server::ResolvesServerCert for Presenting {
+                fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                    Some(Arc::clone(&self.0))
+                }
+            }
+            #[expect(deprecated, reason = "the test server uses the client's provider, ring")]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let certified = rustls::sign::CertifiedKey::new(vec![rustls::pki_types::CertificateDer::from(cert.to_vec())], key);
+            let config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Presenting(Arc::new(certified))));
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let server = async move {
+                use tokio::io::AsyncReadExt as _;
+                let mut tls = acceptor.accept(server).await?;
+                let mut byte = [0u8; 1];
+                let _ = tls.read(&mut byte).await;
+                Ok::<(), std::io::Error>(())
+            };
+            let client = async { tls_upgrade(client, "solanum-rdp-tls-test").await.map(|(_, der)| der) };
+            let (client, _) = tokio::join!(client, server);
+            client
+        }
+
+        fn ring_key(pkcs8: &[u8]) -> Arc<dyn rustls::sign::SigningKey> {
+            #[expect(deprecated, reason = "the test server uses the client's provider, ring")]
+            let provider = rustls::crypto::ring::default_provider();
+            provider.key_provider.load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.to_vec().into())).unwrap()
+        }
+
+        /// The TLS handshake proves the server holds its certificate's key
+        /// (`tls_upgrade`, `PinnedAfter`): with P-256 and RSA 2048 keys
+        /// (Windows' own certificates are RSA 2048), over TLS 1.2 and 1.3, the
+        /// right key connects and gives that certificate, and a server that
+        /// presents the certificate but signs with another key is refused,
+        /// in Solanum's words. An RSA 1024 key, below ring's 2048, is refused
+        /// too. With ironrdp-tls's accept-any mode the wrong-key cases
+        /// connected.
+        #[tokio::test]
+        async fn the_tls_handshake_proves_the_servers_key() {
+            const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/rdp-tls/");
+            let read = |name: &str| std::fs::read(format!("{DIR}{name}")).unwrap();
+            let refused = |result: std::io::Result<Vec<u8>>, what: &str| {
+                let e = result.expect_err(what);
+                let ended = tls_error(e);
+                assert_eq!(ended.kind, EndKind::Failed, "{what}");
+                assert!(ended.text.contains("does not prove it holds its certificate's key"), "{what}: {}", ended.text);
+            };
+            for (kind, cert, right, wrong) in [
+                ("P-256", "p256-a.cert.der", "p256-a.pk8.der", "p256-b.pk8.der"),
+                ("RSA 2048", "rsa-a.cert.der", "rsa-a.pk8.der", "rsa-b.pk8.der"),
+            ] {
+                let cert = read(cert);
+                for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+                    let what = format!("{kind}, {version:?}");
+                    let der = serve_tls(&cert, ring_key(&read(right)), version).await.unwrap_or_else(|e| panic!("{what}, the right key: {e}"));
+                    assert_eq!(der, cert, "{what}: the certificate the key was proven for");
+                    refused(serve_tls(&cert, ring_key(&read(wrong)), version).await, &format!("{what}, signed with another key"));
+                }
+            }
+
+            // RSA 1024: ring will not load such a key, so the test server
+            // signs with its own (TLS 1.2, PKCS#1 v1.5 with SHA-256).
+            #[derive(Debug)]
+            struct Rsa1024(rsa::PrivateKey);
+            impl rustls::sign::SigningKey for Rsa1024 {
+                fn choose_scheme(&self, offered: &[rustls::SignatureScheme]) -> Option<Box<dyn rustls::sign::Signer>> {
+                    offered.contains(&rustls::SignatureScheme::RSA_PKCS1_SHA256).then(|| Box::new(Rsa1024Signer(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+                }
+                fn algorithm(&self) -> rustls::SignatureAlgorithm {
+                    rustls::SignatureAlgorithm::RSA
+                }
+            }
+            #[derive(Debug)]
+            struct Rsa1024Signer(rsa::PrivateKey);
+            impl rustls::sign::Signer for Rsa1024Signer {
+                fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+                    use rsa::signature::{SignatureEncoding as _, Signer as _};
+                    Ok(rsa::pkcs1v15::SigningKey::<sha2_v011::Sha256>::new(self.0.clone()).sign(message).to_vec())
+                }
+                fn scheme(&self) -> rustls::SignatureScheme {
+                    rustls::SignatureScheme::RSA_PKCS1_SHA256
+                }
+            }
+            let small = {
+                use rsa::pkcs8::DecodePrivateKey as _;
+                rsa::PrivateKey::from_pkcs8_der(&read("rsa-1024.pk8.der")).unwrap()
+            };
+            refused(serve_tls(&read("rsa-1024.cert.der"), Arc::new(Rsa1024(small)), &rustls::version::TLS12).await, "RSA 1024, its own key");
+        }
+
+        /// The TLS client logs no keys, whatever `SSLKEYLOGFILE` says (rustls'
+        /// `NoKeyLog`; ironrdp-tls set `KeyLogFile`), sends no early data and
+        /// keeps no session to resume (a resumed handshake proves no key).
+        #[test]
+        fn the_tls_config_logs_no_keys_and_resumes_nothing() {
+            let config = tls_config().unwrap();
+            assert!(!config.key_log.will_log("CLIENT_RANDOM"), "{:?}", config.key_log);
+            assert!(!config.enable_early_data);
+            let resumption = format!("{:?}", config.resumption);
+            assert!(resumption.contains("NoClientSessionStorage"), "TLS 1.3 tickets kept: {resumption}");
+            assert!(resumption.contains("Disabled"), "TLS 1.2 resumption: {resumption}");
+        }
+
+        /// What a failed TLS handshake says: the key-proof words only for a
+        /// signature or certificate problem, its own for a server with TLS 1.0
+        /// or 1.1 only, the plain words otherwise; never a reconnect by itself.
+        #[test]
+        fn a_failed_tls_handshake_says_why() {
+            let said = |e: rustls::Error| tls_error(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+            for e in [
+                rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature),
+                rustls::Error::PeerMisbehaved(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme),
+                rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoSignatureSchemesInCommon),
+            ] {
+                let ended = said(e);
+                assert!(ended.kind == EndKind::Failed && ended.text.contains("does not prove it holds its certificate's key"), "{}", ended.text);
+            }
+            let old = said(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::ServerDoesNotSupportTls12Or13));
+            assert!(old.kind == EndKind::Failed && old.text.contains("only TLS 1.0 or 1.1"), "{}", old.text);
+            let other = said(rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoCipherSuitesInCommon));
+            assert!(other.kind == EndKind::Failed && other.text.starts_with("The TLS handshake failed"), "{}", other.text);
+        }
+
+        /// xrdp 0.9 answers every client with the same licence request, whose
+        /// RSA key declares 512 bits and is 511 (its top byte `0x70`), which
+        /// `ironrdp-pdu` 0.12 (IronRDP 0.14) refuses (`vendor/ironrdp-pdu`). A request of that
+        /// shape (MS-RDPELE's layout, Solanum's own bytes), decoded as the
+        /// connector decodes it: answering it works with a 511-bit modulus and
+        /// with a 505-bit one, the smallest taken, not with a 504-bit one,
+        /// nor with one past 16384 bits (the server picks the size of an
+        /// exponentiation that cannot be interrupted).
+        #[test]
+        fn xrdps_licensing_key_is_taken() {
+            use ironrdp_pdu::rdp::server_license::{ClientNewLicenseRequest, LicensePdu};
+            let utf16z = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+            // A licence request whose key has `size` modulus bytes, the top one
+            // `top`.
+            let request = |size: usize, top: u8| -> Vec<u8> {
+                let mut body = vec![0x11; 32]; // ServerRandom
+                let (company, product) = (utf16z("Solanum test"), utf16z("1"));
+                body.extend_from_slice(&0x0004_0000u32.to_le_bytes()); // ProductInfo
+                body.extend_from_slice(&u32::try_from(company.len()).unwrap().to_le_bytes());
+                body.extend_from_slice(&company);
+                body.extend_from_slice(&u32::try_from(product.len()).unwrap().to_le_bytes());
+                body.extend_from_slice(&product);
+                body.extend_from_slice(&[0x0d, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]); // KeyExchangeList: RSA
+                // A proprietary certificate: RSA1, keylen (72 for xrdp), bitlen
+                // (512), datalen (63), e 65537, a little-endian modulus and 8
+                // zeros.
+                let mut modulus: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap().wrapping_mul(37) | 1).collect();
+                modulus[size - 1] = top;
+                modulus.extend_from_slice(&[0; 8]);
+                let (keylen, bitlen) = (u32::try_from(modulus.len()).unwrap(), u32::try_from(size * 8).unwrap());
+                let mut cert = Vec::new();
+                for word in [1u32, 1, 1] {
+                    cert.extend_from_slice(&word.to_le_bytes()); // version, signature and key algorithms
+                }
+                cert.extend_from_slice(&[0x06, 0x00]); // BB_RSA_KEY_BLOB
+                cert.extend_from_slice(&u16::try_from(20 + modulus.len()).unwrap().to_le_bytes());
+                cert.extend_from_slice(b"RSA1");
+                for word in [keylen, bitlen, bitlen / 8 - 1, 65537] {
+                    cert.extend_from_slice(&word.to_le_bytes());
+                }
+                cert.extend_from_slice(&modulus);
+                cert.extend_from_slice(&[0x08, 0x00, 72, 0x00]); // BB_RSA_SIGNATURE_BLOB, 72 bytes
+                cert.extend_from_slice(&[0x22; 72]);
+                body.extend_from_slice(&[0x03, 0x00]); // BB_CERTIFICATE_BLOB
+                body.extend_from_slice(&u16::try_from(cert.len()).unwrap().to_le_bytes());
+                body.extend_from_slice(&cert);
+                let scope = b"solanum.test\0";
+                body.extend_from_slice(&1u32.to_le_bytes()); // ScopeList: one BB_SCOPE_BLOB
+                body.extend_from_slice(&[0x0e, 0x00]);
+                body.extend_from_slice(&u16::try_from(scope.len()).unwrap().to_le_bytes());
+                body.extend_from_slice(scope);
+                // TS_SECURITY_HEADER (SEC_LICENSE_PKT), then the preamble:
+                // LICENSE_REQUEST, version 2, its size without the header.
+                let mut pdu = vec![0x80, 0x00, 0x00, 0x00, 0x01, 0x02];
+                pdu.extend_from_slice(&u16::try_from(body.len() + 4).unwrap().to_le_bytes());
+                pdu.extend_from_slice(&body);
+                pdu
+            };
+            let answer = |size: usize, top: u8| {
+                let LicensePdu::ServerLicenseRequest(request) = ironrdp_core::decode::<LicensePdu>(&request(size, top)).unwrap() else {
+                    panic!("not a licence request")
+                };
+                ClientNewLicenseRequest::from_server_license_request(&request, &[0x33; 32], &[0x44; 48], "u", "h").map(|_| ())
+            };
+            assert!(answer(64, 0x70).is_ok(), "xrdp's 511-bit key: {:?}", answer(64, 0x70).err());
+            assert!(answer(64, 0x01).is_ok(), "505 bits, the smallest taken: {:?}", answer(64, 0x01).err());
+            // The byte below the top one is 0xf7, so with the top one 0 the
+            // key is 504 bits: refused by the patched check, by its words.
+            let short = answer(64, 0x00).unwrap_err();
+            assert!(format!("{short:?}").contains("shorter than 505 bits"), "{short:?}");
+            assert!(answer(256, 0xc5).is_ok(), "a 2048-bit key: {:?}", answer(256, 0xc5).err());
+            assert!(answer(2048, 0xc5).is_ok(), "16384 bits, the largest taken");
+            let long = answer(2049, 0x01).unwrap_err();
+            assert!(format!("{long:?}").contains("past 16384 bits"), "past 16384 bits: refused before the exponentiation, by the patched check: {long:?}");
+        }
+
+        /// What the server sends the static channels Solanum bounds itself:
+        /// the shared folder's (`rdp_drive::MAX_FILESYSTEM_MESSAGE`, with no
+        /// device in the channel too: `rdp_drive::no_device`, the channel
+        /// sound needs) and the dynamic channels' carrier
+        /// (`DRDYNVC_MAX_MESSAGE`). A message that declares the bound is
+        /// gathered, one that declares a byte more fails the channel before
+        /// anything is kept, and with it the session (`unreadable`: Failed).
+        #[test]
+        fn what_the_server_sends_the_device_channel_is_bounded() {
+            use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+            use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
+            const CHANNEL_ID: u16 = 1004;
+            fn stage_with<T: ironrdp_svc::SvcProcessor + 'static>(channel: T) -> ActiveStage {
+                let mut channels = ironrdp_svc::StaticChannelSet::new();
+                channels.insert(channel);
+                channels.attach_channel_id(std::any::TypeId::of::<T>(), CHANNEL_ID);
+                ActiveStageBuilder {
+                    static_channels: channels,
+                    user_channel_id: 1002,
+                    io_channel_id: 1003,
+                    message_channel_id: None,
+                    share_id: 0x103ea,
+                    compression_type: None,
+                    enable_server_pointer: true,
+                    pointer_software_rendering: false,
+                }
+                .build()
+            }
+            // The first chunk of a message that says how long it is.
+            let declaring = |length: usize| -> Vec<u8> {
+                let mut chunk = ironrdp_core::encode_vec(&ChannelPduHeader { length: u32::try_from(length).unwrap(), flags: ChannelControlFlags::FLAG_FIRST }).unwrap();
+                chunk.extend_from_slice(&[0u8; 64]);
+                ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(McsMessage::SendDataIndication(SendDataIndication { initiator_id: 1002, channel_id: CHANNEL_ID, user_data: chunk.into() }))).unwrap()
+            };
+            let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
+            let mut check = |name: &str, new_stage: &dyn Fn() -> ActiveStage, max: usize| {
+                assert!(new_stage().process(&mut image, ironrdp_pdu::Action::X224, &declaring(max), None).is_ok(), "{name}: at the bound, gathered");
+                let e = new_stage().process(&mut image, ironrdp_pdu::Action::X224, &declaring(max + 1), None).unwrap_err();
+                assert_eq!(unreadable(e).kind, EndKind::Failed, "{name}: past it, the session ends");
+            };
+            check("the device channel", &|| stage_with(crate::rdp_drive::no_device()), crate::rdp_drive::MAX_FILESYSTEM_MESSAGE);
+            check("the dynamic channels' carrier", &|| stage_with(drdynvc()), DRDYNVC_MAX_MESSAGE);
+        }
+
+        /// The negotiation offers NLA alone (TLS and NLA when "Require NLA"
+        /// is off), with the cookie `solanum`, never the user name (D-005);
+        /// a server that selects what was not offered, the old standard RDP
+        /// security (RC4) above all, is refused, in Solanum's words.
+        #[test]
+        fn the_negotiation_offers_what_the_setting_says_and_nothing_else_is_taken() {
+            use ironrdp_connector::Sequence as _;
+            use ironrdp_pdu::nego::{ConnectionConfirm, ConnectionRequest, NegoRequestData, ResponseFlags, SecurityProtocol as P};
+            use ironrdp_pdu::x224::X224;
+            let login = RdpLogin { host: "h".into(), port: 3389, username: "someone".into(), domain: None, password: None };
+            let display = Display { width: 800, height: 600, scale: 100 };
+            for nla in [true, false] {
+                let settings = RdpSettings { nla, ..RdpSettings::default() };
+                // A connector that has sent its request, and that request.
+                let sent = || {
+                    let mut conn = connector::ClientConnector::new(config(&login, "p", &settings, display, &[]).unwrap(), std::net::SocketAddr::from(([127, 0, 0, 1], 1)));
+                    let mut buf = ironrdp_core::WriteBuf::new();
+                    conn.step(&[], None, &mut buf).unwrap();
+                    let request: ConnectionRequest = ironrdp_core::decode::<X224<ConnectionRequest>>(buf.filled()).unwrap().0;
+                    (conn, request)
+                };
+                let (_, request) = sent();
+                let offered = if nla { P::HYBRID | P::HYBRID_EX } else { P::SSL | P::HYBRID | P::HYBRID_EX };
+                assert_eq!(request.protocol, offered, "nla {nla}");
+                assert!(matches!(&request.nego_data, Some(NegoRequestData::Cookie(c)) if c.0 == "solanum"), "nla {nla}: {:?}", request.nego_data);
+                let refused: &[P] = if nla { &[P::empty(), P::SSL] } else { &[P::empty()] };
+                for &protocol in refused {
+                    let (mut conn, _) = sent();
+                    let confirm = ironrdp_core::encode_vec(&X224(ConnectionConfirm::Response { flags: ResponseFlags::empty(), protocol })).unwrap();
+                    let e = conn.step(&confirm, None, &mut ironrdp_core::WriteBuf::new()).unwrap_err();
+                    let ended = negotiation_error(e, nla);
+                    let says = if nla { "does not offer NLA" } else { "old standard RDP security" };
+                    assert!(ended.text.contains(says), "nla {nla}, {protocol}: {}", ended.text);
+                }
+            }
+        }
+
+        /// What the login announces beyond what Solanum chooses stays as it
+        /// was before IronRDP 0.14: sound where the setting says, no time-zone
+        /// name, the RDP version 0.12 sent, no drawing orders, and no
+        /// security below TLS.
+        #[test]
+        fn the_login_announces_nothing_new() {
+            let login = RdpLogin { host: "h".into(), port: 3389, username: "u".into(), domain: None, password: None };
+            let display = Display { width: 800, height: 600, scale: 100 };
+            let plain = config(&login, "p", &RdpSettings::default(), display, &[]).unwrap();
+            let quiet = config(&login, "p", &RdpSettings { sound: false, ..RdpSettings::default() }, display, &[]).unwrap();
+            assert_eq!((plain.audio_playback_mode, quiet.audio_playback_mode), (Some(AudioPlaybackMode::Client), Some(AudioPlaybackMode::Disabled)));
+            assert_eq!((plain.audio_playback_mode(), quiet.audio_playback_mode()), (AudioPlaybackMode::Client, AudioPlaybackMode::Disabled), "what IronRDP makes of it");
+            assert!(plain.dynamic_time_zone.is_none());
+            assert_eq!(plain.rdp_version, ironrdp_pdu::gcc::RdpVersion::V5_PLUS);
+            assert!(!plain.redirect_multiple_audio_devices);
+            assert!(!plain.bitmap.as_ref().unwrap().drawing_orders);
+            assert!(plain.enable_credssp && !plain.enable_standard_rdp_security);
+        }
+
+        /// Solanum's RDP code calls none of IronRDP's opt-in security modes
+        /// (Standard RDP Security with RC4, Entra, RDSTLS redirection, which
+        /// takes SSL that was not asked for, Restricted Admin, Remote Credential
+        /// Guard), no accept-any TLS that checks no signature, no key log,
+        /// and logs in with NTLM alone (a Negotiate or Kerberos login
+        /// would let sspi look for a KDC, a DNS lookup outside NoNetwork).
+        /// Read from the source, the words split so this test does not find
+        /// itself.
+        #[test]
+        fn rdp_uses_no_opt_in_security_modes() {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+            let mut read = Vec::new();
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name.starts_with("rdp") && name.ends_with(".rs") {
+                    read.push((name, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+            assert!(read.len() >= 5, "{:?}", read.iter().map(|(n, _)| n).collect::<Vec<_>>());
+            let forbidden = [
+                ["with_rc4", "_encryption"].concat(),
+                ["with_entra", "_auth"].concat(),
+                ["with_rdstls", "_redirection"].concat(),
+                ["with_restricted", "_admin"].concat(),
+                ["with_remote", "_guard"].concat(),
+                ["enable_standard_rdp_security", ": true"].concat(),
+                ["CredsspAuth::", "Negotiate"].concat(),
+                ["CredsspAuth::", "Kerberos"].concat(),
+                ["DangerouslyAccept", "InvalidCertificate"].concat(),
+                ["upgrade_with_certificate", "_validation"].concat(),
+                ["KeyLogFile", "::new"].concat(),
+            ];
+            for (name, text) in &read {
+                for word in &forbidden {
+                    assert!(!text.contains(word.as_str()), "{name} uses {word}");
+                }
+            }
+            let ntlm = ["CredsspAuth::", "Ntlm"].concat();
+            assert!(read.iter().any(|(_, text)| text.contains(&ntlm)), "the login names NTLM");
         }
 
         /// D-003 (review): "Save to…" saves the offer the window showed: a
@@ -3158,10 +3716,31 @@ mod session {
             let Some(hop) = xrdp_jump_host(&db, true) else { return eprintln!("SOLANUM_XRDP_SSH_* not set: skipped") };
             let behind = || RdpLogin { host: "127.0.0.1".into(), port: 3389, username: "rdptest".into(), domain: None, password: Some("solanum-rdp-test".into()) };
             let settings = RdpSettings { nla: false, ..RdpSettings::default() };
+            // The jump host's sshd log, to see it get a goodbye (A-018).
+            let container = std::env::var("SOLANUM_XRDP_CONTAINER").ok();
+            let sshd_log = |container: &str| -> Vec<String> {
+                let out = std::process::Command::new("docker").args(["exec", container, "cat", "/var/log/sshd.log"]).output().unwrap();
+                String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+            };
+            let logged_before = container.as_deref().map(|c| sshd_log(c).len());
             let (ended, sent) = live_driven(behind(), settings.clone(), Arc::clone(&db), true, 2, None, Some(hop), None, |_| async {}).await;
             let k = kinds_of(&sent);
             assert!(k.contains(&wire::DESKTOP) && k.contains(&wire::RECTS), "{ended:?} {k:?}");
             assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            if let (Some(container), Some(before)) = (container.as_deref(), logged_before) {
+                let since = || sshd_log(container).split_off(before);
+                let goodbye = |l: &String| l.contains("Received disconnect from") && !l.contains("[preauth]");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !since().iter().any(goodbye) && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let lines = since();
+                assert_eq!(lines.iter().filter(|l| goodbye(l)).count(), 1, "the jump host got one goodbye: {lines:#?}");
+                let cut: Vec<_> = lines.iter().filter(|l| l.contains("Connection closed by") || l.contains("Connection reset by") || l.contains("Read error")).collect();
+                assert!(cut.is_empty(), "and saw no cut: {cut:#?}");
+            } else {
+                eprintln!("SOLANUM_XRDP_CONTAINER not set: the jump host's goodbye is not checked");
+            }
             let saved: i64 = db.lock().unwrap().as_ref().unwrap().query_row("SELECT COUNT(*) FROM known_hosts WHERE key_type = 'rdp-tls' AND host = '127.0.0.1' AND port = 3389", [], |r| r.get(0)).unwrap();
             assert_eq!(saved, 1);
 
@@ -3317,8 +3896,13 @@ mod session {
         /// `rdp_drive`; this is IronRDP's Linux backend writing for Windows.)
         /// The drive is found as the shell lists it, and its path, written
         /// there too, must be `\\tsclient\` and the folder's whole name, a
-        /// space in it (Windows reads the name as single bytes: the patched
-        /// `vendor/ironrdp-rdpdr`; IronRDP's UTF-16 gave `\\tsclient\s`).
+        /// space in it (Windows reads the name as single bytes, as IronRDP
+        /// writes it since 0.9.1; its UTF-16 gave `\\tsclient\s`). Then a
+        /// second line copies a file of three times
+        /// `rdp_drive::MAX_FILESYSTEM_MESSAGE` there into another one: Windows
+        /// reads it through the share and writes it back in requests of its
+        /// own size, which must stay under that bound (IronRDP's Linux and
+        /// macOS backend caps reads only).
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: needs SOLANUM_RDP_HOST/PORT/USER/PASSWORD (a test Windows server)"]
         async fn live_rdp_windows_shared_folder_writable() {
@@ -3332,10 +3916,15 @@ mod session {
             let dir = std::env::temp_dir().join(format!("Solanum share-{:08x}", rand::random::<u32>()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("g.txt"), b"delete me").unwrap();
+            let big: Vec<u8> = (0..3 * crate::rdp_drive::MAX_FILESYSTEM_MESSAGE).map(|_| rand::random::<u8>()).collect();
+            std::fs::write(dir.join("big.bin"), &big).unwrap();
             let root = crate::rdp_drive::checked_root(dir.to_str().unwrap(), None).unwrap();
             let name = crate::rdp_drive::drive_name(&dir);
             let line = r#"powershell -NoP -C "$d=@((New-Object -Com Shell.Application).NameSpace(17).Items()|?{$_.Path -like '\\tsclient\*'})[0].Path;Set-Content ($d+'\p.txt') $d;Set-Content ($d+'\m.txt') 'from Windows';Rename-Item ($d+'\m.txt') 'r.txt';Remove-Item ($d+'\g.txt')""#.to_string();
             assert!(line.encode_utf16().count() < 259, "the Run box takes 259 characters: {line}");
+            let copy = r#"powershell -NoP -C "$d=@((New-Object -Com Shell.Application).NameSpace(17).Items()|?{$_.Path -like '\\tsclient\*'})[0].Path;Copy-Item ($d+'\big.bin') ($d+'\back.bin')""#.to_string();
+            assert!(copy.encode_utf16().count() < 259, "the Run box takes 259 characters: {copy}");
+            let expected = big.clone();
             let settings = RdpSettings { drive: dir.to_string_lossy().into_owned(), drive_writable: true, ..RdpSettings::default() };
             let recorder = Arc::new(Recorder::default());
             let watched = dir.clone();
@@ -3357,6 +3946,20 @@ mod session {
                 while tokio::time::Instant::now() < until && (!watched.join("r.txt").exists() || watched.join("g.txt").exists()) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
+                // The large copy, once the Run box has closed.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = d.control.send(Control::Clipboard { active: true, content: Some(LocalContent::Text(copy)) });
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                d.keys(&[(WIN, true), (R, true), (R, false), (WIN, false)]).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                d.keys(&[(CTRL, true), (V, true), (V, false), (CTRL, false)]).await;
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                d.keys(&[(ENTER, true), (ENTER, false)]).await;
+                // Until the copy is whole (Windows may set its size first).
+                let until = tokio::time::Instant::now() + Duration::from_secs(180);
+                while tokio::time::Instant::now() < until && !std::fs::read(watched.join("back.bin")).is_ok_and(|b| b == expected) {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
             })
             .await;
             let state = (
@@ -3365,6 +3968,7 @@ mod session {
                 dir.join("g.txt").exists(),
                 std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0),
             );
+            let back = std::fs::read(dir.join("back.bin")).unwrap_or_default();
             let seen = std::fs::read_to_string(dir.join("p.txt")).unwrap_or_default().trim().to_string();
             eprintln!("live_rdp_windows_shared_folder_writable: Windows sees the folder as {seen:?}");
             let _ = std::fs::remove_dir_all(&dir);
@@ -3373,7 +3977,8 @@ mod session {
             let logs: Vec<String> = sent.iter().filter(|m| u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::LOG).map(|m| String::from_utf8_lossy(&m[wire::HEADER_LEN + 1..]).to_string()).collect();
             assert!(logs.iter().any(|l| l == &format!("Shared folder: \"{name}\" (the server may change it).")), "{logs:?}");
             assert!(state.0.contains("from Windows"), "created and renamed there, here: {state:?}");
-            assert_eq!((state.1, state.2, state.3), (false, false, 2), "m.txt renamed to r.txt, g.txt deleted, p.txt written, nothing else: {state:?}");
+            assert_eq!((state.1, state.2, state.3), (false, false, 4), "m.txt renamed to r.txt, g.txt deleted, p.txt and back.bin written, big.bin kept, nothing else: {state:?}");
+            assert!(back == big, "the copy made through the share is whole: {} of {} bytes", back.len(), big.len());
         }
 
         /// Sound from Windows (SOLANUM_RDP_*): with no shared folder (the
@@ -3505,19 +4110,37 @@ mod session {
             let (rec, offered, wanted) = (Arc::clone(&recorder), text.clone(), text.clone());
             let (ended, _) = live_driven(login, RdpSettings::default(), new_vault(), true, 3, Some(recorder.clone() as Arc<dyn LocalClipboard>), None, None, move |d: Driver| async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                // Offered once: an offer lost while the channel starts must
+                // still fail the test, so only the keys are tried again.
                 let _ = d.control.send(Control::Clipboard { active: true, content: Some(offered) });
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                d.keys(&[(WIN, true), (R, true), (R, false), (WIN, false)]).await;
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                // Paste, select back to the start (Ctrl+A selects nothing
-                // in the Run box), copy.
-                d.keys(&[(CTRL, true), (V, true), (V, false), (CTRL, false)]).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                d.keys(&[(SHIFT, true), (HOME, true), (HOME, false), (SHIFT, false)]).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                d.keys(&[(CTRL, true), (C, true), (C, false), (CTRL, false)]).await;
-                let back = rec.wait_for(&wanted, Duration::from_secs(20)).await;
-                d.keys(&[(ESC, true), (ESC, false)]).await;
+                // A fresh logon's shell may not take Win+R yet (A-010): the
+                // Run-box round trip is tried again until the text comes back,
+                // for 30 s. The deadline only stops new rounds; the last one
+                // gets its full wait. All of it ends well inside live_driven's
+                // 90 s, so the reason for a failure is this assertion's.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                let mut rounds = 0;
+                let back = loop {
+                    rounds += 1;
+                    d.keys(&[(WIN, true), (R, true), (R, false), (WIN, false)]).await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    // Paste, select back to the start (Ctrl+A selects nothing
+                    // in the Run box), copy.
+                    d.keys(&[(CTRL, true), (V, true), (V, false), (CTRL, false)]).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    d.keys(&[(SHIFT, true), (HOME, true), (HOME, false), (SHIFT, false)]).await;
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    d.keys(&[(CTRL, true), (C, true), (C, false), (CTRL, false)]).await;
+                    let back = rec.wait_for(&wanted, Duration::from_secs(5)).await;
+                    d.keys(&[(ESC, true), (ESC, false)]).await;
+                    if back || tokio::time::Instant::now() >= deadline {
+                        break back;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                };
+                // A server copy lost once shows only here: as a pass after two rounds.
+                eprintln!("the clipboard came back after {rounds} round(s)");
                 assert!(back, "the text came back: {:?} {:?}", rec.0.lock().unwrap(), d.log());
             })
             .await;
@@ -3792,6 +4415,25 @@ pub(crate) struct ProcessRoot {
 
 impl ProcessRoot {
     pub(crate) fn create(base: &std::path::Path) -> std::io::Result<ProcessRoot> {
+        // A few times: a failure is kept for the process's life (`files_dir_of`),
+        // and a rename can fail for a moment on Windows (a scanner holding the
+        // new file for a moment), so a short pause after a failure. A
+        // `.locking` file left by a crash stays; it is empty.
+        let mut last = None;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            match Self::create_with(base, &mut || {}) {
+                Ok(root) => return Ok(root),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.expect("tried at least once"))
+    }
+
+    /// `create`, with `between` run after each step (a test sweeps there).
+    pub(crate) fn create_with(base: &std::path::Path, between: &mut dyn FnMut()) -> std::io::Result<ProcessRoot> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -3802,14 +4444,27 @@ impl ProcessRoot {
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let lock = options.open(base.join(format!("{name}.lock")))?;
+        // Made as `.locking`, locked, then renamed: under its final name it
+        // was unlocked for a moment, and another Solanum's sweep in that
+        // moment removed it (A-016). The sweep ignores the `.locking` name.
+        let locking = base.join(format!("{name}.locking"));
+        let lock = options.open(&locking)?;
+        between();
         // Where the system has no file locks, the sweep cannot tell this
         // process is alive, and leaves the folder alone.
         if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+            let _ = std::fs::remove_file(&locking);
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
+        between();
+        if let Err(e) = std::fs::rename(&locking, base.join(format!("{name}.lock"))) {
+            let _ = std::fs::remove_file(&locking);
+            return Err(e);
+        }
+        between();
         let dir = base.join(name);
         builder.recursive(false).create(&dir)?;
+        between();
         Ok(ProcessRoot { dir, _lock: lock })
     }
 }
@@ -4525,6 +5180,28 @@ mod tests {
         drop(live);
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(state, (true, false, false, false, true), "(live kept, gone removed, its lock removed, older removed, other kept)");
+    }
+
+    /// A-016: another Solanum's start-up sweep at any moment of `create`
+    /// leaves the new folder and its lock alone (the lock file is made under a
+    /// name the sweep ignores, and locked before it takes its own); a
+    /// `.locking` file a crash left behind is ignored too.
+    #[test]
+    fn a_sweep_during_create_leaves_the_new_root_alone() {
+        let base = std::env::temp_dir().join(format!("solanum-rdp-files-{:016x}", rand::random::<u64>()));
+        let swept = base.clone();
+        let root = ProcessRoot::create_with(&base, &mut || sweep_files_roots(&swept)).unwrap();
+        sweep_files_roots(&base);
+        let name = root.dir.file_name().unwrap().to_string_lossy().into_owned();
+        let state = (root.dir.is_dir(), base.join(format!("{name}.lock")).exists(), base.join(format!("{name}.locking")).exists());
+        let leftover = base.join("proc-00000000000000bb.locking");
+        std::fs::write(&leftover, b"").unwrap();
+        sweep_files_roots(&base);
+        let leftover_kept = leftover.exists();
+        drop(root);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(state, (true, true, false), "(folder kept, lock kept, no .locking left)");
+        assert!(leftover_kept, "a .locking file was swept");
     }
 
     /// D-019: an input batch longer than the window ever sends is refused

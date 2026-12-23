@@ -49,7 +49,7 @@ More screenshots are in [docs/screenshots](docs/screenshots).
 - **Jump hosts** and SOCKS5 or HTTP proxies, per server
 - Key, password, keyboard-interactive and **two-step logins** (a key, then a password or a code)
 - **Run on connect**: commands typed into the first terminal when the server connects
-- **Autostart** servers when Solanum opens, and **Quick connect**: type an address and go (the server is added to your list for next time)
+- **Autostart** servers when Solanum opens, and **Quick connect**: type an address and go (the server and its login are saved, encrypted, for next time)
 - **Serial consoles** (desktop): a COM port or `/dev/tty*` device as a server or in Quick connect, with speed, data bits, parity, stop bits and flow control as in PuTTY, and **Send break**
 - **Remote desktops** (desktop): a Windows server or xrdp as a server or in Quick connect, see [Remote desktop](#remote-desktop-desktop)
 - **Import hosts** (Add server → Import hosts) from an OpenSSH config, PuTTY (`.reg`), MobaXterm (`.mxtsessions`) or a JSON list: each host's name, address, port and user, never a password or key

@@ -44,8 +44,11 @@ const MAX_NAME: usize = 32;
 
 /// What the server calls the drive (`\\tsclient\<name>`): the folder's own
 /// name when it is plain (letters, digits, space, `-`, `_`, `.`), a space
-/// written `_` as the drive's announce sends it (`vendor/ironrdp-rdpdr`, with
-/// FreeRDP's filter), else "Solanum".
+/// written `_` (as Solanum's patched copy of IronRDP sent it in 1.1.1, so a
+/// share keeps its name; IronRDP keeps a space), else "Solanum". IronRDP
+/// writes it as single bytes and a NUL, as Windows reads it, and replaces
+/// `< > " / \ |`, NUL and a colon that is not last: none of which this
+/// gives.
 pub(crate) fn drive_name(root: &Path) -> String {
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let plain = !name.is_empty()
@@ -136,10 +139,20 @@ pub(crate) fn channel(root: &Path, writable: bool, sink: crate::rdp::Sink) -> Re
 /// session's sound only to a client that has this channel (just as it takes
 /// a shared folder only from one with the sound channel). It announces
 /// nothing, and IronRDP ignores requests for a device it did not announce,
-/// so they never reach the backend.
+/// so they never reach the backend. Wrapped in `Shared` for its bound on
+/// what the server sends (`MAX_FILESYSTEM_MESSAGE`), which IronRDP applies
+/// with no device too.
 pub(crate) fn no_device() -> Rdpdr {
-    Rdpdr::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), "solanum".into())
+    let backend = Shared { inner: Box::new(ironrdp_rdpdr::NoopRdpdrBackend), read_only: true, name: String::new(), sink: None };
+    Rdpdr::new(Box::new(backend), "solanum".into())
 }
+
+/// The largest device redirection message IronRDP gathers for the server
+/// (`RdpdrBackend::max_filesystem_message_size`): past it the channel fails,
+/// and with it the session. IronRDP's Windows backend reads and writes at
+/// most 1 MiB a request, its Linux and macOS one reads at most that; the live
+/// writable test copies a file of three times this through the share.
+pub(crate) const MAX_FILESYSTEM_MESSAGE: usize = 8 * 1024 * 1024;
 
 /// What a read-only share refuses itself.
 const WRITE_PROTECTED: NtStatus = NtStatus::MEDIA_WRITE_PROTECTED;
@@ -229,7 +242,17 @@ pub(crate) fn screen(req: ServerDriveIoRequest) -> PduResult<Screened> {
         R::ServerDriveLockControlRequest(lock) => Screened::Answer(vec![SvcMessage::from(RdpdrPdu::ClientDriveLockControlResponse(ClientDriveLockControlResponse {
             device_io_reply: DeviceIoResponse::new(lock.device_io_request, NtStatus::SUCCESS),
         }))]),
-        other => Screened::Pass(other),
+        // What only reads, closes or flushes, passed on as it came. Every
+        // variant is named: one IronRDP adds then fails to compile here
+        // instead of slipping past a read-only share.
+        pass @ (R::ServerDriveQueryInformationRequest(_)
+        | R::DeviceCloseRequest(_)
+        | R::ServerDriveQueryDirectoryRequest(_)
+        | R::ServerDriveNotifyChangeDirectoryRequest(_)
+        | R::ServerDriveQueryVolumeInformationRequest(_)
+        | R::DeviceReadRequest(_)
+        | R::DeviceFlushBuffersRequest(_)
+        | R::ServerDriveQuerySecurityRequest(_)) => Screened::Pass(pass),
     })
 }
 
@@ -251,6 +274,11 @@ impl std::fmt::Debug for Shared {
 ironrdp_core::impl_as_any!(Shared);
 
 impl RdpdrBackend for Shared {
+    /// Solanum's bound, or the backend's own if it is smaller.
+    fn max_filesystem_message_size(&self) -> Option<usize> {
+        Some(self.inner.max_filesystem_message_size().map_or(MAX_FILESYSTEM_MESSAGE, |own| own.min(MAX_FILESYSTEM_MESSAGE)))
+    }
+
     fn supports_drive_security(&self) -> bool {
         self.inner.supports_drive_security()
     }
@@ -323,6 +351,14 @@ impl RdpdrBackend for Shared {
 
     fn reject_printer_write(&mut self, req: DeviceIoRequest) -> PduResult<Vec<SvcMessage>> {
         self.inner.reject_printer_write(req)
+    }
+
+    fn handle_printer_using_xps(&mut self, device_id: u32) -> PduResult<()> {
+        self.inner.handle_printer_using_xps(device_id)
+    }
+
+    fn prints_xps(&self) -> bool {
+        self.inner.prints_xps()
     }
 }
 
@@ -509,10 +545,11 @@ mod tests {
 
     /// Windows lists a shared folder under the name in its announce's
     /// `DeviceData`, which it reads as single bytes up to the first NUL.
-    /// IronRDP wrote it as UTF-16, so Windows showed the first letter
-    /// (`\\tsclient\s`); the patched copy (`vendor/ironrdp-rdpdr`) writes the
-    /// whole name that way, with FreeRDP's filter. `drive_name` keeps it
-    /// ASCII; the copy turns anything else into `_` for any caller.
+    /// IronRDP 0.9.0 wrote it as UTF-16, so Windows showed the first letter
+    /// (`\\tsclient\s`, which a patched copy fixed until 0.9.1 did the same);
+    /// IronRDP now writes the name's bytes and a NUL, replacing `< > " / \ |`,
+    /// NUL and a colon that is not last. `drive_name` gives only names that
+    /// filter leaves as they are.
     #[test]
     fn the_drive_is_announced_under_its_whole_name() {
         fn announced(name: String) -> Vec<u8> {
@@ -530,7 +567,10 @@ mod tests {
             buf[24..24 + length].to_vec()
         }
         assert_eq!(announced(drive_name(Path::new("/srv/my share_2.0"))), b"my_share_2.0\0", "the whole name, single bytes, one NUL");
-        assert_eq!(announced("a b:c<d>e\"f/g\\h|i\u{e9}\u{0}j".into()), b"a_b_c_d_e_f_g_h_i__j\0");
+        // What IronRDP's filter would change never reaches it.
+        for odd in ["/srv/a:b", "/srv/a<b", "/srv/a>b", "/srv/a\"b", "/srv/a|b", "/srv/caf\u{e9}"] {
+            assert_eq!(drive_name(Path::new(odd)), "Solanum", "{odd}");
+        }
     }
 
     /// Only a folder this computer may share: not the filesystem root, not

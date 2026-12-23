@@ -335,8 +335,16 @@ fn lock_path_of(root: &Path) -> PathBuf {
 /// A new root's lock file, created exclusively (owner-only on Unix) and
 /// locked. Where the system has no file locks it is removed again (`None`):
 /// a root without a lock file is never swept, whatever another instance's
-/// locking would say.
+/// locking would say. It is made as `<name>.locking`, locked, then renamed:
+/// under its final name it was unlocked for a moment, and a sweep in that
+/// moment removed it (A-016); the sweep ignores the `.locking` name, so one
+/// a crash left in those two calls stays (it is empty).
 fn create_root_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    create_root_lock_with(path, &mut || {})
+}
+
+/// `create_root_lock`, with `between` run after each step (a test sweeps there).
+fn create_root_lock_with(path: &Path, between: &mut dyn FnMut()) -> std::io::Result<Option<std::fs::File>> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -344,16 +352,31 @@ fn create_root_lock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path)?;
+    let mut locking = path.as_os_str().to_os_string();
+    locking.push("ing");
+    let locking = PathBuf::from(locking);
+    let file = opts.open(&locking)?;
+    between();
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => {}
         Err(std::fs::TryLockError::Error(_)) => {
             drop(file);
-            let _ = std::fs::remove_file(path);
-            Ok(None)
+            let _ = std::fs::remove_file(&locking);
+            return Ok(None);
         }
-        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let _ = std::fs::remove_file(&locking);
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
     }
+    between();
+    if let Err(e) = std::fs::rename(&locking, path) {
+        drop(file);
+        let _ = std::fs::remove_file(&locking);
+        return Err(e);
+    }
+    between();
+    Ok(Some(file))
 }
 
 impl LiveEdits {
@@ -1813,6 +1836,30 @@ mod tests {
         std::fs::write(session.join("aaaa0004").join("big.log"), b"half downloaded").unwrap();
         std::fs::write(session.join("aaaa0009.synced"), hex::encode(sha(b"x"))).unwrap();
         root
+    }
+
+    /// A-016: another instance's start-up sweep at any moment of
+    /// `create_root_lock` leaves the new lock alone (made as `.locking`,
+    /// locked, then renamed); a `.locking` file a crash left is ignored.
+    #[test]
+    fn a_sweep_during_create_root_lock_leaves_the_lock_alone() {
+        let base = std::env::temp_dir().join(format!("solanum-sweep-test-{}", random_hex(6)));
+        std::fs::create_dir_all(&base).unwrap();
+        let lock_path = base.join(format!("solanum-{}.lock", random_hex(12)));
+        let swept = base.clone();
+        let file = create_root_lock_with(&lock_path, &mut || {
+            sweep_stale_roots(&swept);
+        })
+        .unwrap()
+        .expect("this system has file locks");
+        sweep_stale_roots(&base);
+        assert!(lock_path.exists(), "the lock was swept while it was being made");
+        let leftover = base.join(format!("solanum-{}.locking", random_hex(12)));
+        std::fs::write(&leftover, b"").unwrap();
+        sweep_stale_roots(&base);
+        assert!(leftover.exists(), "a .locking file was swept");
+        drop(file);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

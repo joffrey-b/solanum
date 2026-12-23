@@ -46,7 +46,8 @@ cat "$work"/keys/*.pub > "$work/image/authorized_keys"
 
 docker build -q -t "$name" "$work/image" >/dev/null
 docker rm -f "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" \
+# NET_ADMIN, inside its own network namespace only: the SFTP throughput test adds a delay there.
+docker run -d --name "$name" --cap-add NET_ADMIN \
   -p 127.0.0.1:2201:2201 -p 127.0.0.1:2202:2202 -p 127.0.0.1:2203:2203 -p 127.0.0.1:2204:2204 \
   -p 127.0.0.1:2205:2205 -p 127.0.0.1:2206:2206 -p 127.0.0.1:2207:2207 -p 127.0.0.1:2208:2208 \
   -p 127.0.0.1:2209:2209 -p 127.0.0.1:2210:2210 \
@@ -60,4 +61,4 @@ docker exec "$name" cat /tmp/hostkeys.txt > "$work/out/hostkeys.txt"
 
 cd "$repo/src-tauri"
 [ -f ../dist/index.html ] || { mkdir -p ../dist; echo '<!doctype html><title>ci</title>' > ../dist/index.html; }
-SOLANUM_SSH_FIXTURES="$work" cargo test --locked --lib ssh_stack_tests -- --ignored --test-threads=1 "$@"
+SOLANUM_SSH_FIXTURES="$work" SOLANUM_SSH_CONTAINER="$name" cargo test --locked --lib ssh_stack_tests -- --ignored --test-threads=1 "$@"

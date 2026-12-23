@@ -317,6 +317,10 @@ pub struct Link {
     session: client::Handle<MonitorHandler>,
     /// The jump host's connection the session rides on: kept as long as it.
     _hop: Option<client::Handle<MonitorHandler>>,
+    /// What ends the transports (A-018), the session's first, then the jump
+    /// host's: dropped with the `Link`, which ends them (a link given up), or
+    /// by `close()` once their goodbyes went out.
+    guards: Vec<crate::ssh_connect::KillGuard>,
 }
 
 impl Link {
@@ -326,11 +330,24 @@ impl Link {
     }
 
     /// Ends the connection, then the jump host's under it (a second each
-    /// at most: dropping them would end them too, without a goodbye).
+    /// at most: dropping them would end them too, without a goodbye). The
+    /// goodbye is only queued; each transport is ended once it has gone, or
+    /// after `GOODBYE_BOUND` (A-018: a server holding a key exchange would
+    /// keep it otherwise). The target's goes out through the hop, so the hop
+    /// is told only once the target's transport has gone or its bound passed.
     #[cfg(not(target_os = "android"))]
     pub(crate) async fn close(self) {
-        for handle in std::iter::once(self.session).chain(self._hop) {
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        let Link { session, _hop: hop, guards } = self;
+        let mut guards = guards.into_iter();
+        let _ = tokio::time::timeout(Duration::from_secs(1), session.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        if let Some(target) = guards.next() {
+            crate::ssh_connect::after_watching(target, crate::ssh_connect::GOODBYE_BOUND).await;
+        }
+        if let Some(hop) = &hop {
+            let _ = tokio::time::timeout(Duration::from_secs(1), hop.disconnect(russh::Disconnect::ByApplication, "", "en")).await;
+        }
+        for guard in guards {
+            crate::ssh_connect::after_watching(guard, crate::ssh_connect::GOODBYE_BOUND).await;
         }
     }
 }
@@ -867,10 +884,16 @@ pub struct MonitorHandler {
     host: String,
     port: u16,
     verdict: Arc<std::sync::Mutex<Option<KeyVerdict>>>,
+    /// The channels the server opened unasked on this connection (A-001).
+    unrequested: crate::ssh_connect::UnrequestedChannels,
 }
 
 impl client::Handler for MonitorHandler {
     type Error = russh::Error;
+
+    // A monitor asks for nothing but its probe's channel, so every channel
+    // the server opens towards it is refused, `forwarded-tcpip` too (A-001).
+    crate::ssh_connect::refuse_unrequested_channels!();
 
     async fn check_server_key(
         &mut self,
@@ -1053,8 +1076,11 @@ async fn connect_through(
     let _ = tcp.set_nodelay(true);
     let hop_link = establish(tcp, db, hop, hop_login, connect_timeout).await.map_err(on_hop)?;
     let channel = open_direct(&hop_link.session, hop, &target.host, target.port).await?;
+    // A failure from here on drops `hop_link`, which ends the hop (A-018).
     let mut link = establish(channel.into_stream(), db, target, login, connect_timeout).await?;
     link._hop = Some(hop_link.session);
+    // The hop's transport is ended after the target's, never under it.
+    link.guards.extend(hop_link.guards);
     Ok(link)
 }
 
@@ -1127,6 +1153,10 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let target = format!("{}:{}", auth.host, auth.port);
+    // Every return below that gives the link up drops `guard`, which ends the
+    // transport: russh's task would outlive the attempt otherwise (A-018).
+    let mut guard = crate::ssh_connect::KillGuard::new();
+    let stream = guard.wrap(stream);
 
     // Same algorithm policy as an interactive connection to this server: no
     // SHA-1 unless the server's legacy setting allows it, trusted key types
@@ -1142,6 +1172,7 @@ where
         host: auth.host.clone(),
         port: auth.port,
         verdict: Arc::clone(&verdict),
+        unrequested: Default::default(),
     };
 
     // Handshake budget mirrors the interactive path. We don't expose it
@@ -1192,7 +1223,7 @@ where
     // is not counted as a failed login.
     let none = tokio::time::timeout(crate::ssh_connect::AUTH_REPLY_TIMEOUT, session.authenticate_none(login.user.clone())).await;
     match none {
-        Ok(Ok(client::AuthResult::Success)) => return Ok(Link { session, _hop: None }),
+        Ok(Ok(client::AuthResult::Success)) => return Ok(Link { session, _hop: None, guards: vec![guard] }),
         Ok(Ok(client::AuthResult::Failure { remaining_methods, .. })) => {
             let usable = if login.key.is_some() {
                 remaining_methods.contains(&russh::MethodKind::PublicKey)
@@ -1232,7 +1263,7 @@ where
     )
     .await;
     match result {
-        Ok(()) => Ok(Link { session, _hop: None }),
+        Ok(()) => Ok(Link { session, _hop: None, guards: vec![guard] }),
         Err(crate::ssh_connect::AuthFailure::Refused(reason)) => {
             Err(ConnectError::Refused(format!("{}@{}: {}", login.user, target, reason)))
         }
@@ -1911,6 +1942,90 @@ mod tests {
         let err = poll_once(&link.session, &[], Duration::from_secs(10)).await.unwrap_err();
         assert!(matches!(&err, PollError::Output(m) if m.contains("1 MiB")), "{err:?}");
         assert!(!link.session.is_closed(), "the connection stays");
+    }
+
+    /// A-001: a monitor asks its server for nothing but its probe's session
+    /// channel, so every channel the server opens towards it is refused
+    /// (`forwarded-tcpip` too: a monitor never asks for a remote forward),
+    /// and the link stays, until a server that keeps going passes the budget.
+    #[tokio::test]
+    async fn a_monitor_connection_refuses_every_channel_the_server_opens() {
+        let db = trusting_db();
+        let served = serve(Script { exec_output: Some(b"x".to_vec()), ..Script::default() }, vec![ed25519_key(1)]);
+        let seen = Arc::clone(&served.seen);
+        let auth = node(PASSWORD);
+        let link = establish(served.stream, &db, &auth, prepare_login(&auth).unwrap(), Duration::from_secs(5)).await.unwrap();
+        // One probe: the client's first request since its login (see `opens_not_refused`).
+        let _ = poll_once(&link.session, &[], Duration::from_secs(10)).await;
+        let server = seen.lock().unwrap().handle.clone().expect("the server's side");
+        assert_eq!(opens_not_refused(&server, true).await, Vec::<(&str, String)>::new());
+        assert!(!link.session.is_closed(), "the connection stays");
+        assert!(link.session.channel_open_session().await.is_ok(), "and still opens channels");
+        // The rest of the budget, then the end.
+        let prohibited = |r: &Result<russh::Channel<russh::server::Msg>, russh::Error>| {
+            matches!(r, Err(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::AdministrativelyProhibited)))
+        };
+        for n in opens_made(true)..crate::ssh_connect::UNREQUESTED_CHANNEL_BUDGET {
+            let open = tokio::time::timeout(Duration::from_secs(5), server.channel_open_x11("127.0.0.1", 6010)).await;
+            assert!(matches!(&open, Ok(r) if prohibited(r)), "open {}: {open:?}", n + 1);
+        }
+        let past = tokio::time::timeout(Duration::from_secs(5), server.channel_open_x11("127.0.0.1", 6010)).await;
+        assert!(!matches!(&past, Ok(r) if prohibited(r)), "one past the budget: {past:?}");
+        assert!(eventually(|| link.session.is_closed()).await, "the monitor ended the connection");
+    }
+
+    /// A-018: a link the server holds in a key exchange ends when it is
+    /// dropped (its guards end the transport); before the fix russh's task,
+    /// and the server's side, stayed.
+    #[tokio::test]
+    async fn dropping_a_monitor_link_ends_its_stalled_transport() {
+        let db = trusting_db();
+        let served = serve(Script::default(), vec![ed25519_key(1)]);
+        let seen = Arc::clone(&served.seen);
+        let (pipe, swallow) = stalling(served.stream);
+        let mut guard = crate::ssh_connect::KillGuard::new();
+        let transport = guard.wrap(pipe);
+        let handler = MonitorHandler { db: Arc::clone(&db), host: "127.0.0.1".into(), port: 22, verdict: Arc::default(), unrequested: Default::default() };
+        let mut config = crate::ssh_connect::build_ssh_client_config(&Default::default());
+        config.limits = russh::Limits::new(1 << 30, 1 << 30, Duration::from_millis(300));
+        let mut session = client::connect_stream(Arc::new(config), transport, handler).await.expect("handshake");
+        assert!(session.authenticate_password(USER, PASSWORD).await.unwrap().success());
+        let _ = session.channel_open_session().await.expect("the first request");
+        let link = Link { session, _hop: None, guards: vec![guard] };
+        let server = seen.lock().unwrap().handle.clone().expect("the server's side");
+        swallow.begin().await;
+        assert!(!link.session.is_closed(), "stalled, not ended");
+        drop(link);
+        // An open the server asks for now fails once its side of the pipe has
+        // closed; while the client still ran stalled, it would wait.
+        let open = tokio::time::timeout(Duration::from_secs(3), server.channel_open_session()).await;
+        assert!(matches!(open, Ok(Err(_))), "the server's side sees the connection gone: {:?}", open.map(|r| r.map(|_| ())));
+    }
+
+    /// A link through a jump host says goodbye through it before the hop is
+    /// told: the target's server sees a disconnect, not its connection cut.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn closing_a_link_through_a_jump_host_says_goodbye_before_the_hop_goes() {
+        let db = trusting_db();
+        let handler = || MonitorHandler { db: Arc::clone(&db), host: "127.0.0.1".into(), port: 22, verdict: Arc::default(), unrequested: Default::default() };
+        let config = Arc::new(crate::ssh_connect::build_ssh_client_config(&Default::default()));
+        for round in 0..8 {
+            let target = serve(Script::default(), vec![ed25519_key(1)]);
+            let slot = Arc::new(StdMutex::new(Some(target.stream)));
+            let hop_served = serve(Script { direct_to: Some(slot), ..Script::default() }, vec![ed25519_key(1)]);
+            let mut hop_guard = crate::ssh_connect::KillGuard::new();
+            let mut hop = client::connect_stream(Arc::clone(&config), hop_guard.wrap(hop_served.stream), handler()).await.expect("hop handshake");
+            assert!(hop.authenticate_password(USER, PASSWORD).await.unwrap().success());
+            let channel = hop.channel_open_direct_tcpip("target", 22, "127.0.0.1", 0).await.expect("direct-tcpip");
+            let mut guard = crate::ssh_connect::KillGuard::new();
+            let mut session = client::connect_stream(Arc::clone(&config), guard.wrap(channel.into_stream()), handler()).await.expect("handshake");
+            assert!(session.authenticate_password(USER, PASSWORD).await.unwrap().success());
+            Link { session, _hop: Some(hop), guards: vec![guard, hop_guard] }.close().await;
+            assert!(eventually(|| target.seen.lock().unwrap().ended_cleanly.is_some()).await, "round {round}: the target's session ended");
+            assert_eq!(target.seen.lock().unwrap().ended_cleanly, Some(true), "round {round}: the target's server saw its connection cut");
+            assert!(eventually(|| hop_served.seen.lock().unwrap().ended_cleanly == Some(true)).await, "round {round}: the hop said goodbye too");
+        }
     }
 
     /// F-018: the poller shows an over-cap probe as an error of every metric,

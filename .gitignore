@@ -23,13 +23,17 @@ dist-ssr
 *.sln
 *.sw?
 
-# Server-side PHP code lives in a separate deployment (cPanel host).
-# Kept locally as a reference snapshot but never committed.
-mock-api/
-
-# Claude Code local state — permission allowlists, scheduled-task locks.
-# Project-specific to each developer's machine, not meant to be shared.
-.claude/
+# Claude Code local state — permission allowlists, scheduled-task locks,
+# worktrees. Project-specific to each developer's machine, not meant to be shared.
+# The reviewer agents in .claude/agents/, their guard in .claude/hooks/ and the
+# deny rules in .claude/settings.json are committed, for GitLab only:
+# scripts/publish-github.mjs leaves .claude out of what GitHub gets.
+**/.claude/*
+!/.claude/agents/
+!/.claude/hooks/
+!/.claude/settings.json
+CLAUDE.local.md
+.mcp.json
 
 # Generated icon artefacts. The canonical source is `app-icon.png`. Anything
 # derived from it (`tools/fix-icon.ps1` output + `npm run tauri icon` source)
@@ -42,9 +46,6 @@ app-icon3.png
 # the final `app-icon.png` is the canonical source; everything else stays
 # on the dev machine.
 logos/
-# Old CSS snapshot kept while migrating xterm styling — superseded by
-# the current src/index.css. Not part of the build.
-original_index.css
 
 # Local config / environment files. Anything matching is per-developer
 # secrets (or a personal override) and must not land in version control.

@@ -160,7 +160,7 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect, onRdpC
                 foldLineSettings
               />
               <p className="text-[10.5px] text-zinc-400 leading-snug pt-1">
-                This port is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.
+                Unless the same port with these settings is already in your root directory, it is added there. Edit or remove it anytime from the node grid.
               </p>
             </>
           ) : (<>
@@ -262,7 +262,7 @@ const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect, onRdpC
           )}
 
           <p className="text-[10.5px] text-zinc-400 leading-snug pt-1">
-            This host is saved as a node in your root directory for reuse. Edit or remove it anytime from the node grid.
+            Unless a server with this address, port and its own user name (not one from a saved login) is already in your root directory, it is added there with its user name and the password, or the key and its passphrase, you type, encrypted in your profile. Edit or remove it anytime from the node grid.
           </p>
           </>)}
         </div>

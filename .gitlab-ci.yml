@@ -3,7 +3,7 @@
 # Runners this file expects (their tags are set in the two `.…-runner` templates below):
 #
 #   linux-mint  (a Linux Mint 22 machine). If it uses the Docker executor: the `image:` lines are used as written and scripts/ci-linux-deps.sh installs
-#            the rest as root, except Node for build-linux: the Rust image has none, and the job then says so.
+#            the rest as root, except Node for build-linux, licenses and audit-cargo: the Rust image has none, and the job then says so.
 #            If it uses the shell executor: the `image:` lines are ignored, so the machine
 #            itself needs Node.js 22.12+, Rust (stable, installed for the gitlab-runner user) and these packages:
 #              build-essential pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
@@ -120,6 +120,8 @@ licenses:
   script:
     - npm ci
     - npm run check:licenses
+    # Needs the crates check:licenses just downloaded, which the frontend job lacks (A-005).
+    - REQUIRE_CARGO_METADATA=1 node --test tests/scripts/rust-version.test.mjs
 
 # tauri::generate_context! embeds the frontend bundle at compile time and refuses to build if the folder
 # is missing. The tests never look inside it, so a stub is enough.
@@ -172,10 +174,9 @@ clippy-windows:
 
 # Dependency advisories, weekly from the schedule (and by hand, where a failure only informs). A scheduled run fails on
 # a new vulnerability, or a crate newly found unsound or yanked (unmaintained ones are listed only), so it turns the
-# pipeline red. Named here, each with its reason in SECURITY.md: RUSTSEC-2023-0071, the `rsa` timing side channel (no
-# fixed release); RUSTSEC-2024-0429, glib 0.18's iterator (fixed only in releases the GTK 3 stack does not use);
-# RUSTSEC-2026-0574 to -0582, heapless 0.7's data structures (fixed only in 0.9; IronRDP's smartcard crate pins 0.7 and
-# keeps only bytes in its Vec, which none of them concerns; Solanum uses no smartcard).
+# pipeline red. `npm run audit:cargo` (scripts/audit-cargo.mjs) is the same as GitHub's audit: it audits a copy of the
+# lockfile where the vendored crates (src-tauri/vendor) get their crates.io source back (cargo-audit skips a package
+# without one), and names the advisories that do not fail it, each with its reason in SECURITY.md.
 audit-cargo:
   stage: test
   extends: .rust-linux
@@ -185,7 +186,7 @@ audit-cargo:
       allow_failure: true
   script:
     - cargo install cargo-audit --locked
-    - cargo audit --file src-tauri/Cargo.lock --deny unsound --deny yanked --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0574 --ignore RUSTSEC-2026-0575 --ignore RUSTSEC-2026-0576 --ignore RUSTSEC-2026-0577 --ignore RUSTSEC-2026-0578 --ignore RUSTSEC-2026-0579 --ignore RUSTSEC-2026-0580 --ignore RUSTSEC-2026-0581 --ignore RUSTSEC-2026-0582
+    - npm run -s audit:cargo
 
 audit-npm:
   stage: test

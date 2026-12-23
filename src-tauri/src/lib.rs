@@ -60,12 +60,76 @@ mod local_path;
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod open_guard;
 mod atomic_transfer;
+mod sftp_list;
 // Android starts no local programs, so most of it is unused there.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod child_env;
 // Android has no live edit (the command refuses first), so most of it is unused there.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod live_edit;
+
+/// Tests only: an allocator that counts the bytes live on each thread, so a
+/// test on a single-thread runtime can see what a step keeps or frees
+/// (batch 7: what a closed SSH channel keeps). It changes nothing it is
+/// given: the system's null for a failed allocation goes back as it came
+/// (`try_reserve` relies on it), and only successful allocations count. The
+/// counter is a `const` thread-local `Cell`, which allocates nothing itself.
+#[cfg(test)]
+pub(crate) mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn add(bytes: isize) {
+        let _ = LIVE.try_with(|live| live.set(live.get().wrapping_add(bytes)));
+    }
+
+    /// The bytes allocated on this thread and not freed on it yet.
+    pub(crate) fn live() -> isize {
+        LIVE.with(|live| live.get())
+    }
+
+    pub(crate) struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() {
+                add(layout.size() as isize);
+            }
+            ptr
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() {
+                add(layout.size() as isize);
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+            add(-(layout.size() as isize));
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let moved = unsafe { System.realloc(ptr, layout, new_size) };
+            if !moved.is_null() {
+                add(new_size as isize - layout.size() as isize);
+            }
+            moved
+        }
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING_ALLOCATOR: alloc_count::Counting = alloc_count::Counting;
+
 use ssh_manager::SshState;
 use local_path::{guard_local_path, LocalAccess};
 // The mirror's remote walk uses the same name check as downloads.
@@ -481,48 +545,125 @@ fn open_vault_blob(data: &[u8], key: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>, St
         .map_err(|e| format!("[CRYPTO] DECRYPT_FAILURE: Possible wrong key or corrupted data. Details: {}", e))
 }
 
-/// Copies `data` into a sqlite-allocated buffer wrapped in `OwnedData`.
-/// `Connection::deserialize` requires a buffer allocated by `sqlite3_malloc`
-/// because it frees it via `SQLITE_DESERIALIZE_FREEONCLOSE`.
-fn to_sqlite_owned(data: &[u8]) -> Result<OwnedData, String> {
-    let sz = data.len();
-    let raw = unsafe { ffi::sqlite3_malloc64(sz as u64) } as *mut u8;
-    let ptr = NonNull::new(raw).ok_or("[DATABASE] SQLITE_MALLOC_FAILED")?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), sz);
-        Ok(OwnedData::from_raw_nonnull(ptr, sz))
-    }
-}
+/// The largest vault image (the SQLite database before compression) Solanum
+/// saves or opens. A real profile is well under it even with thousands of
+/// servers; a corrupt or hostile file cannot make an unlock allocate more, and
+/// a profile that grew past it is refused at its save, never at the next
+/// unlock (which would lock its owner out).
+const MAX_VAULT_IMAGE: usize = 64 * 1024 * 1024;
 
-/// Compress the plaintext SQLite serialisation before it is encrypted.
-/// Errors here are surfaced as crypto-domain errors because the caller's
-/// invariant ("save the DB") is what's broken, not just I/O.
-fn vault_compress(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    zstd::stream::encode_all(plaintext, VAULT_COMPRESS_LEVEL)
-        .map_err(|e| format!("[VAULT] COMPRESS_FAILED: {}", e))
-}
+/// The vault image in the buffer SQLite takes over (`deserialize` frees it,
+/// `sqlite3_malloc64`'d). Wiped if it is dropped before SQLite has it, on
+/// every early return included. Once SQLite owns it, it is SQLite's heap,
+/// which Solanum cannot wipe.
+struct SqliteImage(Option<OwnedData>);
 
-/// Decompress the post-decrypt body when a vault is read. Bounded by a
-/// generous max-size guard so a corrupt or hostile file can't make us
-/// allocate gigabytes — a real Solanum SQLite snapshot is well under
-/// 64 MiB even with thousands of nodes.
-fn vault_decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
-    const MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
-    let mut out = Vec::new();
-    let mut decoder = zstd::stream::Decoder::new(compressed)
-        .map_err(|e| format!("[VAULT] DECOMPRESS_INIT_FAILED: {}", e))?;
-    use std::io::Read;
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = decoder.read(&mut buf)
-            .map_err(|e| format!("[VAULT] DECOMPRESS_FAILED: {}", e))?;
-        if n == 0 { break; }
-        if out.len() + n > MAX_DECOMPRESSED {
-            return Err("[VAULT] DECOMPRESS_TOO_LARGE: refusing to inflate past 64 MiB".into());
+impl SqliteImage {
+    /// A zeroed buffer of `len` bytes (zeroed before anything is written, as
+    /// the copy it replaces initialised it).
+    fn zeroed(len: usize) -> Result<Self, String> {
+        if len == 0 || len > MAX_VAULT_IMAGE {
+            return Err(format!("[VAULT] DECOMPRESS_BAD_SIZE: a vault image of {len} bytes is refused"));
         }
-        out.extend_from_slice(&buf[..n]);
+        let raw = unsafe { ffi::sqlite3_malloc64(len as u64) } as *mut u8;
+        let ptr = NonNull::new(raw).ok_or("[VAULT] IMAGE_MEMORY_UNAVAILABLE: not enough memory to open the profile")?;
+        unsafe {
+            std::ptr::write_bytes(ptr.as_ptr(), 0, len);
+            Ok(SqliteImage(Some(OwnedData::from_raw_nonnull(ptr, len))))
+        }
     }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        self.0.as_deref_mut().unwrap_or_default()
+    }
+
+    /// Hands the buffer to SQLite: no wipe from here on.
+    fn into_sqlite(mut self) -> OwnedData {
+        self.0.take().expect("the image is handed over once")
+    }
+}
+
+impl Drop for SqliteImage {
+    fn drop(&mut self) {
+        if let Some(data) = self.0.as_mut() {
+            (**data).zeroize();
+        }
+    }
+}
+
+/// Compress the plaintext SQLite serialisation before it is encrypted, in
+/// one pass into a buffer reserved once at zstd's bound, so the compressed
+/// image (which is the plaintext, zstd being lossless) exists in that buffer
+/// alone and is wiped with it. The frame records its content size, which lets
+/// `vault_decompress` decode it in one pass too; every Solanum reads such a
+/// frame. A save past `MAX_VAULT_IMAGE` is refused here.
+fn vault_compress(image: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+    if image.len() > MAX_VAULT_IMAGE {
+        return Err(format!(
+            "[VAULT] IMAGE_TOO_LARGE: the profile has grown past {} MiB, the most Solanum can open again, so this change was not saved to its file. Remove something large (a long note or library entry) and it saves again.",
+            MAX_VAULT_IMAGE / (1024 * 1024)
+        ));
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(zstd::zstd_safe::compress_bound(image.len()))
+        .map_err(|_| "[VAULT] COMPRESS_MEMORY_UNAVAILABLE: not enough memory to save the profile".to_string())?;
+    zstd::bulk::Compressor::new(VAULT_COMPRESS_LEVEL)
+        .and_then(|mut compressor| compressor.compress_to_buffer(image, &mut *out))
+        .map_err(|e| format!("[VAULT] COMPRESS_FAILED: {}", e))?;
     Ok(out)
+}
+
+/// Decompress the post-decrypt body straight into the buffer SQLite will
+/// take over, allocated once at the image's size, so the plaintext image
+/// exists there alone: no growing `Vec` leaving copies behind, no staging
+/// buffer. A frame that records its size (every vault this version saved)
+/// is decoded in one pass; an older one is decoded twice, first only counted,
+/// through a wiped scratch buffer. Past `MAX_VAULT_IMAGE` it is refused
+/// before anything that size is allocated. What zstd keeps while decoding
+/// (its context, C memory) is not wiped.
+fn vault_decompress(compressed: &[u8]) -> Result<SqliteImage, String> {
+    use std::io::Read;
+    let one_frame = zstd::zstd_safe::find_frame_compressed_size(compressed).is_ok_and(|n| n == compressed.len());
+    if let (true, Ok(Some(size))) = (one_frame, zstd::zstd_safe::get_frame_content_size(compressed)) {
+        let len = usize::try_from(size).ok().filter(|len| *len <= MAX_VAULT_IMAGE).ok_or_else(vault_image_too_large)?;
+        let mut image = SqliteImage::zeroed(len)?;
+        let written = zstd::bulk::Decompressor::new()
+            .and_then(|mut decompressor| decompressor.decompress_to_buffer(compressed, image.bytes()))
+            .map_err(|e| format!("[VAULT] DECOMPRESS_FAILED: {}", e))?;
+        if written != len {
+            return Err("[VAULT] DECOMPRESS_FAILED: the profile's size does not match its content".into());
+        }
+        return Ok(image);
+    }
+    let decoder = || {
+        zstd::stream::read::Decoder::with_buffer(compressed).map_err(|e| format!("[VAULT] DECOMPRESS_INIT_FAILED: {}", e))
+    };
+    let mut scratch = Zeroizing::new(vec![0u8; 64 * 1024]);
+    let mut counting = decoder()?;
+    let mut len = 0usize;
+    loop {
+        let n = counting.read(&mut scratch).map_err(|e| format!("[VAULT] DECOMPRESS_FAILED: {}", e))?;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        if len > MAX_VAULT_IMAGE {
+            return Err(vault_image_too_large());
+        }
+    }
+    // Its window (zstd's C memory) goes before the image is allocated.
+    drop(counting);
+    let mut image = SqliteImage::zeroed(len)?;
+    let mut filling = decoder()?;
+    filling.read_exact(image.bytes()).map_err(|e| format!("[VAULT] DECOMPRESS_FAILED: {}", e))?;
+    if filling.read(&mut scratch[..1]).map_err(|e| format!("[VAULT] DECOMPRESS_FAILED: {}", e))? != 0 {
+        return Err("[VAULT] DECOMPRESS_FAILED: the profile decoded differently twice".into());
+    }
+    Ok(image)
+}
+
+fn vault_image_too_large() -> String {
+    format!("[VAULT] DECOMPRESS_TOO_LARGE: refusing to inflate past {} MiB", MAX_VAULT_IMAGE / (1024 * 1024))
 }
 
 /// Create a file that only its owner can read or write (0600 on Unix; elsewhere the parent folder's
@@ -615,15 +756,41 @@ fn save_locked_vault(
 /// pool by `save_vault_async`, so the SQLite serialise, zstd compression,
 /// AES-GCM encrypt, and fsync stay off the tokio worker pool.
 fn save_vault_blocking(conn: &mut Connection, vault: &OpenVault) -> Result<(), String> {
-    let serialized = conn.serialize(MAIN_DB)
-        .map_err(|e| format!("[DATABASE] SERIALIZE_FAILED: {}", e))?;
+    // SQLite keeps the pages of deleted rows: past the cap, the image shrinks
+    // only through VACUUM (its copy stays in memory: `temp_store = MEMORY`), so
+    // removing what made it grow lets the next save through.
+    // Only when it can help: with no free pages (VACUUM leaves none) a profile
+    // still past the cap is refused without rewriting it at every save again.
+    let (size, free): (i64, i64) = conn
+        .query_row("SELECT page_count * page_size, freelist_count FROM pragma_page_count(), pragma_page_size(), pragma_freelist_count()", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| format!("[DATABASE] SIZE_FAILED: {}", e))?;
+    if u64::try_from(size).unwrap_or(u64::MAX) > MAX_VAULT_IMAGE as u64 && free > 0 {
+        conn.execute_batch("VACUUM").map_err(|e| format!("[DATABASE] VACUUM_FAILED: {}", e))?;
+    }
+    let serialized = SerializedImage(conn.serialize(MAIN_DB)
+        .map_err(|e| format!("[DATABASE] SERIALIZE_FAILED: {}", e))?);
     // Compress-then-encrypt. Order matters: compressing AFTER encryption
     // is useless because AES-GCM ciphertext is indistinguishable from
     // random. Doing it before keeps the on-disk file small AND keeps
     // ciphertext semantically secure.
-    let compressed = Zeroizing::new(vault_compress(&serialized)?);
+    let compressed = vault_compress(&serialized.0)?;
     let blob = seal_vault_blob(&compressed, &vault.key, &vault.kdf)?;
     write_file_atomically(&vault.path, &blob)
+}
+
+/// What `serialize` gave: SQLite's live database (`Data::Shared`, a vault
+/// that was loaded), or a copy of it (`Data::Owned`, a new profile's first
+/// session: SQLite copies a database it did not get through `deserialize`).
+/// The copy is wiped when it goes, on every return; the live database never
+/// is.
+struct SerializedImage<'a>(rusqlite::serialize::Data<'a>);
+
+impl Drop for SerializedImage<'_> {
+    fn drop(&mut self) {
+        if let rusqlite::serialize::Data::Owned(copy) = &mut self.0 {
+            (**copy).zeroize();
+        }
+    }
 }
 
 /// Atomic write: fresh temp file next to `path` -> fsync -> rename over `path`.
@@ -917,11 +1084,11 @@ fn check_vault_schema(conn: &Connection) -> Result<(), String> {
 /// `parse_vault_blob`, a foreign or newer schema by `check_vault_schema`.
 fn load_vault(encrypted_data: &[u8], key: &[u8; 32]) -> Result<Connection, String> {
     let raw = open_vault_blob(encrypted_data, key)?;
-    let decrypted_data = Zeroizing::new(vault_decompress(&raw)?);
+    let image = vault_decompress(&raw)?;
+    drop(raw);
 
     let mut conn = open_vault_memory_db()?;
-    let owned = to_sqlite_owned(&decrypted_data)?;
-    conn.deserialize(MAIN_DB, owned, false)
+    conn.deserialize(MAIN_DB, image.into_sqlite(), false)
         .map_err(|e| format!("[DATABASE] DESERIALIZE_FAILED: {}", e))?;
     conn.execute_batch(SECURE_DELETE_PRAGMA)
         .map_err(|e| format!("[DATABASE] PRAGMA_FAILED: {}", e))?;
@@ -1659,6 +1826,120 @@ mod vault_schema_tests {
 }
 
 #[cfg(test)]
+mod vault_image_tests {
+    use super::*;
+
+    /// Bytes that do not compress well, the same every run.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    fn decoded(compressed: &[u8]) -> Result<Vec<u8>, String> {
+        vault_decompress(compressed).map(|mut image| image.bytes().to_vec())
+    }
+
+    /// The sizes around the decoders' buffers, both frame kinds: one that
+    /// records its size (every save from now on) and one that does not (the
+    /// streaming encoder every earlier vault was written with).
+    #[test]
+    fn images_of_every_size_come_back_whole_from_both_kinds_of_frame() {
+        let scratch = 64 * 1024;
+        for len in [1, 2, scratch - 1, scratch, scratch + 1, 3 * scratch + 7, 5 * 1024 * 1024 + 3] {
+            for image in [noise(len, len as u64), vec![b'x'; len]] {
+                let sized = vault_compress(&image).unwrap();
+                assert_eq!(zstd::zstd_safe::get_frame_content_size(&sized).unwrap(), Some(len as u64), "{len}");
+                assert_eq!(decoded(&sized).unwrap(), image, "a frame with its size, {len} bytes");
+                let older = zstd::stream::encode_all(&image[..], VAULT_COMPRESS_LEVEL).unwrap();
+                assert_eq!(zstd::zstd_safe::get_frame_content_size(&older).unwrap(), None);
+                assert_eq!(decoded(&older).unwrap(), image, "a frame without its size, {len} bytes");
+            }
+        }
+    }
+
+    /// Every earlier Solanum reads a vault this one writes: its streaming
+    /// decoder takes a frame that records its size.
+    #[test]
+    fn older_builds_read_what_this_one_compresses() {
+        let image = noise(200_000, 7);
+        assert_eq!(zstd::stream::decode_all(&vault_compress(&image).unwrap()[..]).unwrap(), image);
+    }
+
+    /// Two frames one after the other (no Solanum wrote that, but the old
+    /// decoder read it) still decode as one image, through the counting path.
+    #[test]
+    fn several_frames_decode_as_one_image() {
+        let (a, b) = (noise(70_000, 1), noise(30_000, 2));
+        let mut both = vault_compress(&a).unwrap().to_vec();
+        both.extend_from_slice(&vault_compress(&b).unwrap());
+        assert_eq!(decoded(&both).unwrap(), [a, b].concat());
+    }
+
+    /// The bound: exactly `MAX_VAULT_IMAGE` saves and loads, one byte more is
+    /// refused at the save, and a frame that says or decodes to more is
+    /// refused at the load, whether it records its size or not.
+    #[test]
+    fn the_largest_image_saves_and_loads_and_one_byte_more_does_not() {
+        let at_limit = vec![0u8; MAX_VAULT_IMAGE];
+        let sized = vault_compress(&at_limit).unwrap();
+        assert_eq!(decoded(&sized).unwrap().len(), MAX_VAULT_IMAGE);
+        let older = zstd::stream::encode_all(&at_limit[..], VAULT_COMPRESS_LEVEL).unwrap();
+        assert_eq!(decoded(&older).unwrap().len(), MAX_VAULT_IMAGE);
+
+        let past = vec![0u8; MAX_VAULT_IMAGE + 1];
+        let refused = vault_compress(&past).err().unwrap();
+        assert!(refused.starts_with("[VAULT] IMAGE_TOO_LARGE") && !refused.contains("decrypt"), "{refused}");
+        let sized_past = zstd::bulk::compress(&past, VAULT_COMPRESS_LEVEL).unwrap();
+        assert_eq!(zstd::zstd_safe::get_frame_content_size(&sized_past).unwrap(), Some(MAX_VAULT_IMAGE as u64 + 1));
+        let older_past = zstd::stream::encode_all(&past[..], VAULT_COMPRESS_LEVEL).unwrap();
+        for frame in [sized_past, older_past] {
+            let refused = decoded(&frame).err().unwrap();
+            assert!(refused.starts_with("[VAULT] DECOMPRESS_TOO_LARGE") && !refused.contains("decrypt"), "{refused}");
+        }
+    }
+
+    /// A frame cut short fails cleanly, through both paths, and so does an
+    /// empty body. (A changed byte cannot reach the decoder: AES-GCM checks
+    /// the body first.)
+    #[test]
+    fn a_frame_cut_short_is_an_error() {
+        let image = noise(150_000, 3);
+        let sized = vault_compress(&image).unwrap();
+        let older = zstd::stream::encode_all(&image[..], VAULT_COMPRESS_LEVEL).unwrap();
+        for frame in [sized.to_vec(), older] {
+            assert!(decoded(&frame[..frame.len() / 2]).is_err());
+            assert!(decoded(&frame[..frame.len() - 1]).is_err());
+        }
+        assert!(decoded(&[]).is_err());
+    }
+
+    /// `serialize` hands back a copy for a database SQLite did not get through
+    /// `deserialize` (a new profile's first session: the copy the save wipes)
+    /// and the live buffer for a loaded vault (which the save leaves alone).
+    /// A rusqlite or SQLite change to that shows up here.
+    #[test]
+    fn a_new_profile_serialises_as_a_copy_and_a_loaded_one_as_its_live_buffer() {
+        let mut fresh = open_vault_memory_db().unwrap();
+        create_vault_schema(&fresh).unwrap();
+        let image = fresh.serialize(MAIN_DB).unwrap();
+        assert!(matches!(image, rusqlite::serialize::Data::Owned(_)), "a new database serialises as a copy");
+        let bytes = image.to_vec();
+        drop(image);
+        let key = [7u8; 32];
+        let blob = seal_vault_blob(&vault_compress(&bytes).unwrap(), &key, &test_kdf(9)).unwrap();
+        let mut loaded = load_vault(&blob, &key).unwrap();
+        assert!(matches!(loaded.serialize(MAIN_DB).unwrap(), rusqlite::serialize::Data::Shared(_)), "a loaded vault serialises as its live buffer");
+    }
+}
+
+#[cfg(test)]
 mod vault_format_tests {
     use super::*;
 
@@ -1851,6 +2132,68 @@ mod vault_format_tests {
         no_decrypt(&err);
         let err = parse_vault_header(b"OMNV\x01rest-of-an-original-app-file").map(|_| ()).unwrap_err();
         assert!(err.contains("UNSUPPORTED_PROFILE"), "{err}");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn note_titles(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn.prepare("SELECT title FROM notes ORDER BY title").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    }
+
+    /// A profile that grew past `MAX_VAULT_IMAGE` is refused at its save and
+    /// its file left as it was; once the user removes what made it grow, the
+    /// next save shrinks it (SQLite keeps deleted pages until a VACUUM) and
+    /// goes through, and the file opens with the rest intact. On a vault
+    /// loaded from its file, as users have (SQLite's memdb, `Data::Shared`),
+    /// with `secure_delete` still on after the VACUUM.
+    #[test]
+    fn a_profile_past_the_cap_saves_again_once_the_large_note_is_gone() {
+        let dir = scratch_dir();
+        let path = dir.join("big.solanum");
+        let key = [5u8; 32];
+        let vault = OpenVault { key: Zeroizing::new(key), kdf: test_kdf(3), path: path.clone(), _lock: ProfileLock::acquire(&path).unwrap() };
+        save_vault_blocking(&mut small_vault_conn(), &vault).unwrap();
+        let mut conn = load_vault(&fs::read(&path).unwrap(), &key).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let big = "x".repeat(MAX_VAULT_IMAGE + 1024 * 1024);
+        conn.execute("INSERT INTO notes(title,body) VALUES ('big', ?1)", [&big]).unwrap();
+        drop(big);
+        let refused = save_vault_blocking(&mut conn, &vault).unwrap_err();
+        assert!(refused.starts_with("[VAULT] IMAGE_TOO_LARGE") && !refused.to_lowercase().contains("decrypt"), "{refused}");
+        assert_eq!(fs::read(&path).unwrap(), saved, "a refused save leaves the file as it was");
+        conn.execute("DELETE FROM notes WHERE title = 'big'", []).unwrap();
+        save_vault_blocking(&mut conn, &vault).expect("saves again once the note is gone");
+        let image = conn.serialize(MAIN_DB).unwrap();
+        assert!(matches!(image, rusqlite::serialize::Data::Shared(_)) && image.len() < MAX_VAULT_IMAGE, "{} bytes", image.len());
+        drop(image);
+        let secure: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap();
+        assert_eq!(secure, 1, "secure_delete survives the VACUUM");
+        let reopened = load_vault(&fs::read(&path).unwrap(), &key).unwrap();
+        assert!(note_titles(&reopened).is_empty());
+        let host: String = reopened.query_row("SELECT host FROM servers", [], |r| r.get(0)).unwrap();
+        assert_eq!(host, "198.51.100.7");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A save never touches the live database it serialises (a loaded vault
+    /// gives `Data::Shared`, SQLite's own buffer): what was added before a
+    /// save is still there after it, the next save carries it, and the file
+    /// holds it all.
+    #[test]
+    fn saving_a_loaded_vault_leaves_its_live_database_alone() {
+        let dir = scratch_dir();
+        let path = dir.join("loaded.solanum");
+        let key = [6u8; 32];
+        let vault = OpenVault { key: Zeroizing::new(key), kdf: test_kdf(4), path: path.clone(), _lock: ProfileLock::acquire(&path).unwrap() };
+        save_vault_blocking(&mut small_vault_conn(), &vault).unwrap();
+        let mut conn = load_vault(&fs::read(&path).unwrap(), &key).unwrap();
+        conn.execute("INSERT INTO notes(title,body) VALUES ('one','1')", []).unwrap();
+        save_vault_blocking(&mut conn, &vault).unwrap();
+        assert_eq!(note_titles(&conn), ["one"], "the live database after a save");
+        conn.execute("INSERT INTO notes(title,body) VALUES ('two','2')", []).unwrap();
+        save_vault_blocking(&mut conn, &vault).unwrap();
+        let reopened = load_vault(&fs::read(&path).unwrap(), &key).unwrap();
+        assert_eq!(note_titles(&reopened), ["one", "two"]);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2110,10 +2453,10 @@ mod profile_lock_tests {
         let dir = scratch_dir();
         let path = dir.join("p.solanum");
         let window = DbState::default();
-        open_profile_into_state(&window, path.clone(), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        open_profile_into_state(&window, &SshState::new().epoch(), path.clone(), PW.into(), OpenMode::CreateOnly).await.unwrap();
         *window.conn.lock().unwrap() = None;
         *window.vault.lock().unwrap() = None;
-        open_profile_into_state(&window, path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap();
+        open_profile_into_state(&window, &SshState::new().epoch(), path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap();
         let bak = fs::read(sidecar_path(&path, "bak")).unwrap();
         window.conn.lock().unwrap().as_ref().unwrap()
             .execute("INSERT INTO notes(title,body) VALUES ('unsaved','kept')", []).unwrap();
@@ -2121,23 +2464,23 @@ mod profile_lock_tests {
         // The webview reloads and the user unlocks the same profile again: with a
         // wrong password nothing changes, with the right one the open state is kept
         // as it is (unsaved rows, session-start backup).
-        let err = open_profile_into_state(&window, path.clone(), "wrong password!".into(), OpenMode::OpenOnly).await.unwrap_err();
+        let err = open_profile_into_state(&window, &SshState::new().epoch(), path.clone(), "wrong password!".into(), OpenMode::OpenOnly).await.unwrap_err();
         assert!(err.to_lowercase().contains("decrypt"), "the picker must show 'Wrong password.': {err}");
         assert!(window.vault.lock().unwrap().is_some(), "a wrong password does not close the open profile");
-        open_profile_into_state(&window, path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap();
+        open_profile_into_state(&window, &SshState::new().epoch(), path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap();
         let kept: i64 = window.conn.lock().unwrap().as_ref().unwrap()
             .query_row("SELECT COUNT(*) FROM notes WHERE title='unsaved'", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 1, "the open database is kept, unsaved rows included");
         assert_eq!(fs::read(sidecar_path(&path, "bak")).unwrap(), bak, "the session-start backup is not replaced");
 
         let other_process = DbState::default();
-        let err = open_profile_into_state(&other_process, path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap_err();
+        let err = open_profile_into_state(&other_process, &SshState::new().epoch(), path.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap_err();
         assert_in_use(&err);
         assert!(other_process.conn.lock().unwrap().is_none());
 
         *window.conn.lock().unwrap() = None;
         *window.vault.lock().unwrap() = None; // what close_profile does
-        open_profile_into_state(&other_process, path, PW.into(), OpenMode::OpenOnly).await.unwrap();
+        open_profile_into_state(&other_process, &SshState::new().epoch(), path, PW.into(), OpenMode::OpenOnly).await.unwrap();
         let _ = fs::remove_dir_all(dir);
     }
 }
@@ -2348,6 +2691,132 @@ mod profile_input_tests {
 }
 
 #[cfg(test)]
+mod profile_boundary_tests {
+    use super::*;
+    const PW: &str = "boundary test password";
+
+    fn scratch_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("solanum-boundary-test-{:016x}", rand::thread_rng().gen::<u64>()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_path(db: &DbState) -> Option<PathBuf> {
+        db.vault.lock().unwrap().as_ref().map(|v| v.path.clone())
+    }
+
+    fn close(db: &DbState) {
+        *db.conn.lock().unwrap() = None;
+        *db.vault.lock().unwrap() = None;
+    }
+
+    /// A profile made and closed again, as a picker would find it.
+    async fn existing_profile(path: &std::path::Path) {
+        let maker = DbState::default();
+        open_profile_into_state(&maker, &SshState::new().epoch(), path.to_path_buf(), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        close(&maker);
+    }
+
+    /// A-006: while profile A is open, opening B or creating C is refused
+    /// before any Argon2 run, lock or file: A stays as it was, B's lock stays
+    /// free and C is not written. The message names no profile and has no
+    /// "decrypt" (which the picker would show as "Wrong password.").
+    #[tokio::test]
+    async fn another_profile_is_refused_while_one_is_open() {
+        let dir = scratch_dir();
+        let (a, b, c) = (dir.join("a.solanum"), dir.join("b.solanum"), dir.join("c.solanum"));
+        existing_profile(&b).await;
+        let (db, ssh) = (DbState::default(), SshState::new());
+        open_profile_into_state(&db, &ssh.epoch(), a.clone(), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        for (path, mode) in [(b.clone(), OpenMode::OpenOnly), (c.clone(), OpenMode::CreateOnly)] {
+            let err = open_profile_into_state(&db, &ssh.epoch(), path, PW.into(), mode).await.unwrap_err();
+            assert_eq!(err, PROFILE_OPEN_MSG);
+        }
+        assert!(!PROFILE_OPEN_MSG.to_lowercase().contains("decrypt"));
+        assert_eq!(open_path(&db).as_deref(), Some(a.as_path()), "the open profile was replaced");
+        assert!(db.conn.lock().unwrap().is_some());
+        assert!(!sidecar_path(&b, "bak").exists(), "B was opened (its backup rewritten) before the refusal");
+        assert!(!c.exists(), "a refused create wrote its profile");
+        let other = DbState::default();
+        open_profile_into_state(&other, &SshState::new().epoch(), b.clone(), PW.into(), OpenMode::OpenOnly).await.expect("B's lock is free");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A-006's review: an open that a lock overtakes (a reload during its
+    /// Argon2 run, the new page's start-up lock finishing first) leaves
+    /// nothing open: refused at install when a lock ran meanwhile, at once
+    /// while one runs, and after the same-path check when one ran meanwhile.
+    #[tokio::test]
+    async fn an_open_a_lock_overtakes_leaves_nothing_open() {
+        let dir = scratch_dir();
+        let a = dir.join("a.solanum");
+        existing_profile(&a).await;
+        let (db, ssh) = (DbState::default(), SshState::new());
+
+        let started = ssh.epoch();
+        ssh.next_epoch();
+        ssh.next_epoch();
+        let err = open_profile_into_state(&db, &started, a.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap_err();
+        assert_eq!(err, ssh_manager::PROFILE_CLOSING_MSG);
+        assert!(db.vault.lock().unwrap().is_none() && db.conn.lock().unwrap().is_none(), "something was installed");
+        let other = DbState::default();
+        open_profile_into_state(&other, &SshState::new().epoch(), a.clone(), PW.into(), OpenMode::OpenOnly).await.expect("its lock was released");
+        close(&other);
+
+        ssh.next_epoch();
+        let err = open_profile_into_state(&db, &ssh.epoch(), a.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap_err();
+        assert_eq!(err, ssh_manager::PROFILE_CLOSING_MSG, "an open while a lock runs");
+        ssh.next_epoch();
+
+        open_profile_into_state(&db, &ssh.epoch(), a.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap();
+        let started = ssh.epoch();
+        ssh.next_epoch();
+        ssh.next_epoch();
+        let err = open_profile_into_state(&db, &started, a.clone(), PW.into(), OpenMode::OpenOnly).await.unwrap_err();
+        assert_eq!(err, ssh_manager::PROFILE_CLOSING_MSG, "a same-path check a lock overtook");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A-012: two teardowns at once run one after the other, so the epoch
+    /// says "closing" while either runs. The first is held on the connection
+    /// map (after its first bump and its save, which fails at once with no
+    /// profile open); the second must wait for its turn, not bump the epoch
+    /// back to even.
+    #[tokio::test]
+    async fn a_second_teardown_waits_for_the_first_and_keeps_the_epoch_closing() {
+        let (db, ssh) = (DbState::default(), SshState::new());
+        let monitors: MonitorMap = Arc::default();
+        let mirrors: MirrorMap = Arc::default();
+        let settings: SharedSettings = Arc::new(tokio::sync::Mutex::new(monitor::MonitorSettings::default()));
+        let held = ssh.connections.lock().await;
+        let first = teardown_profile(&db, &ssh, &monitors, &mirrors, &settings, live_edit::StopReason::ProfileClosed);
+        let second = teardown_profile(&db, &ssh, &monitors, &mirrors, &settings, live_edit::StopReason::ProfileClosed);
+        tokio::pin!(first, second);
+        let ran = tokio::time::timeout(std::time::Duration::from_millis(200), async { tokio::join!(&mut first, &mut second) }).await;
+        assert!(ran.is_err(), "the teardowns got past the held connection map");
+        assert!(ssh.epoch().closing(), "a teardown runs, yet the epoch says nothing is closing");
+        drop(held);
+        let _ = tokio::join!(first, second);
+        assert_eq!(ssh.profile_epoch.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert!(!ssh.epoch().closing());
+    }
+
+    /// A-008: `local_path_is_dir` answers only through the guard, as every
+    /// other local command does.
+    #[test]
+    fn local_path_is_dir_goes_through_the_guard() {
+        #[cfg(target_os = "linux")]
+        assert!(local_path_is_dir_inner("/proc/self/environ").is_err(), "/proc is answered");
+        let dir = scratch_dir();
+        let file = dir.join("f.txt");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(local_path_is_dir_inner(&file.to_string_lossy()), Ok(false));
+        assert_eq!(local_path_is_dir_inner(&dir.to_string_lossy()), Ok(true));
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
 mod vault_state_tests {
     use super::*;
 
@@ -2388,7 +2857,7 @@ mod vault_state_tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("p.solanum");
         let state = DbState::default();
-        open_profile_into_state(&state, path.clone(), "state-test password".into(), OpenMode::CreateOnly).await.unwrap();
+        open_profile_into_state(&state, &SshState::new().epoch(), path.clone(), "state-test password".into(), OpenMode::CreateOnly).await.unwrap();
         {
             let guard = state.conn.lock().unwrap();
             guard.as_ref().unwrap().execute("INSERT INTO notes(title,body) VALUES ('t','saved by a command')", []).unwrap();
@@ -2470,7 +2939,7 @@ mod teardown_tests {
         use std::io::Read;
         let dir = scratch_dir();
         let db = DbState::default();
-        open_profile_into_state(&db, dir.join("p.solanum"), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        open_profile_into_state(&db, &SshState::new().epoch(), dir.join("p.solanum"), PW.into(), OpenMode::CreateOnly).await.unwrap();
         let ssh = SshState::new();
         let monitors: MonitorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let mirrors: MirrorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -2521,7 +2990,7 @@ mod teardown_tests {
     async fn locking_ends_rdp_sessions_and_their_prompts() {
         let dir = scratch_dir();
         let db = DbState::default();
-        open_profile_into_state(&db, dir.join("p.solanum"), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        open_profile_into_state(&db, &SshState::new().epoch(), dir.join("p.solanum"), PW.into(), OpenMode::CreateOnly).await.unwrap();
         let ssh = SshState::new();
         let monitors: MonitorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let mirrors: MirrorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -2554,7 +3023,7 @@ mod teardown_tests {
         let dir = scratch_dir();
         let path = dir.join("p.solanum");
         let db = DbState::default();
-        open_profile_into_state(&db, path.clone(), PW.into(), OpenMode::CreateOnly).await.unwrap();
+        open_profile_into_state(&db, &SshState::new().epoch(), path.clone(), PW.into(), OpenMode::CreateOnly).await.unwrap();
         let ssh = SshState::new();
         let monitors: MonitorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
         let mirrors: MirrorMap = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
@@ -3207,6 +3676,11 @@ async fn teardown_profile(
     settings: &SharedSettings,
     reason: live_edit::StopReason,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    // One teardown at a time (A-012), the turn taken before the epoch moves:
+    // a second Lock, or the exit hook during a Lock, waits for this one and
+    // then finds little left. Every step below is bounded, so it cannot wait
+    // for ever; a step added here must be bounded too.
+    let _turn = ssh.teardown_turn.lock().await;
     // Work begun before this point must not register anything from now on
     // (a connect still handshaking, a tunnel replay list being seeded).
     ssh.next_epoch();
@@ -3275,7 +3749,7 @@ async fn teardown_profile(
         .lock()
         .await
         .drain()
-        .map(|(_, h)| Arc::new(tokio::sync::Mutex::new(h)))
+        .map(|(_, h)| Arc::new(ssh_connect::Conn::new(h)))
         .collect();
     ssh.sftp_sessions.lock().await.clear();
     ssh.forwarded_targets.lock().await.clear();
@@ -3286,8 +3760,9 @@ async fn teardown_profile(
     ssh.channel_gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
     ssh.info_probes.lock().await.clear();
     ssh.tunnels.lock().await.clear();
-    ssh_connect::close_handles(connections, ssh_connect::CLOSE_TIMEOUT).await;
-    ssh_connect::close_handles(jumps, ssh_connect::CLOSE_TIMEOUT).await;
+    // The jump hosts after the connections they carry: their goodbyes go
+    // out through them.
+    ssh_connect::close_targets_then_hops(connections, jumps, ssh_connect::CLOSE_TIMEOUT).await;
 
     // The next profile starts from its own monitor settings (F-080).
     *settings.lock().await = monitor::MonitorSettings::default();
@@ -3594,7 +4069,11 @@ async fn setup_master_db(
     password: String,
     state: tauri::State<'_, DbState>,
     settings: tauri::State<'_, SharedSettings>,
+    ssh: tauri::State<'_, SshState>,
 ) -> Result<(), String> {
+    let epoch = ssh.epoch();
+    // Wiped on every return; the open wipes what it is handed.
+    let mut password = Zeroizing::new(password);
     // The active profile must be picked before this command — the UI does
     // it from the picker screen. Refuse early instead of silently writing
     // to a default path.
@@ -3605,7 +4084,7 @@ async fn setup_master_db(
 
     ensure_profiles_dir(&app_handle)?;
     let path = profile_path(&app_handle, &profile_name)?;
-    open_profile_into_state(&state, path, password, OpenMode::OpenOnly).await?;
+    open_profile_into_state(&state, &epoch, path, std::mem::take(&mut *password), OpenMode::OpenOnly).await?;
     load_monitor_settings(&state, &settings).await;
     Ok(())
 }
@@ -3714,22 +4193,54 @@ fn check_new_master_password(password: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Refused while another profile is open (A-006): opening one over it would
+/// drop it without a save and leave its sessions running against the new
+/// vault. The window always locks first; the picker that shows this cannot.
+const PROFILE_OPEN_MSG: &str = "[STATE] PROFILE_OPEN: Another profile is still open. Lock it first, or restart Solanum.";
+
+/// `PROFILE_OPEN_MSG` if a profile other than `path` is open.
+fn refuse_another_open_profile(state: &DbState, path: &std::path::Path) -> Result<(), String> {
+    // One guard at a time (the install takes conn, then vault).
+    let open = state.vault.lock().map_err(|_| "[STATE] LOCK_FAILED_VAULT")?.as_ref().map(|v| v.path.clone());
+    let refused = match open {
+        Some(open) => open != path,
+        // A connection without its vault is no profile that could be saved.
+        None => state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED_CONN")?.is_some(),
+    };
+    if refused {
+        return Err(PROFILE_OPEN_MSG.into());
+    }
+    Ok(())
+}
+
 /// Run `open_profile_vault` on the blocking pool and install the result in
 /// `state`. Argon2id with m=64MiB is CPU-heavy (≈0.5–2s depending on hardware);
 /// running it on the async runtime would block every other Tauri command for
 /// that duration. The password buffer is zeroized once the closure is done.
+///
+/// `epoch` is the profile epoch the command saw when it started. An open
+/// outlives a teardown (a reload during the Argon2 run: the new page's
+/// start-up lock finishes first), and must then leave nothing behind, or the
+/// picker would sit over an open profile (A-006's review): refused if a lock
+/// is running, after the same-path check if one ran meanwhile, and at install.
 async fn open_profile_into_state(
     state: &DbState,
+    epoch: &ssh_manager::ProfileEpoch,
     path: PathBuf,
-    mut password: String,
+    password: String,
     mode: OpenMode,
 ) -> Result<(), String> {
+    // Wiped on every return, the refusals before any Argon2 run included.
+    let password = Zeroizing::new(password);
+    if epoch.closing() {
+        return Err(ssh_manager::PROFILE_CLOSING_MSG.into());
+    }
     // Unlocking the profile this process already has open (the webview was
     // reloaded without locking first): our own profile lock would refuse a second
     // open. Check the password against the key in memory instead and keep
     // everything as it is: unsaved changes, live sessions, the session-start
-    // backup. A wrong password changes nothing either. Opening a DIFFERENT
-    // profile keeps the old state, and its lock, until the new one is open.
+    // backup. A wrong password changes nothing either. Opening a different
+    // profile while one is open is refused below (A-006).
     if mode == OpenMode::OpenOnly {
         let open_here = state.vault.lock()
             .map_err(|_| "[STATE] LOCK_FAILED_VAULT")?
@@ -3738,13 +4249,13 @@ async fn open_profile_into_state(
             .map(|v| (v.kdf, v.key.clone()));
         if let Some((kdf, open_key)) = open_here {
             let matches = tokio::task::spawn_blocking(move || {
-                let res = derive_key(&password, &kdf).map(|k| keys_match(&Zeroizing::new(k), &open_key));
-                password.zeroize();
-                res
+                derive_key(&password, &kdf).map(|k| keys_match(&Zeroizing::new(k), &open_key))
             })
             .await
             .map_err(|e| format!("[CRYPTO] KDF_JOIN: {}", e))??;
-            return if matches {
+            return if matches && !epoch.current() {
+                Err(ssh_manager::PROFILE_CLOSING_MSG.into())
+            } else if matches {
                 Ok(())
             } else {
                 // Contains "decrypt" on purpose: the picker shows "Wrong password.".
@@ -3752,10 +4263,10 @@ async fn open_profile_into_state(
             };
         }
     }
+    // Before any Argon2 run, any lock taken or file written.
+    refuse_another_open_profile(state, &path)?;
     let (conn, vault) = tokio::task::spawn_blocking(move || {
-        let res = open_profile_vault(&path, &password, mode);
-        password.zeroize();
-        res
+        open_profile_vault(&path, &password, mode)
     })
     .await
     .map_err(|e| format!("[CRYPTO] KDF_JOIN: {}", e))??;
@@ -3771,6 +4282,15 @@ async fn open_profile_into_state(
     // DbState half-initialised (a connection without the key to save it).
     let mut conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED_CONN")?;
     let mut vault_guard = state.vault.lock().map_err(|_| "[STATE] LOCK_FAILED_VAULT")?;
+    // Checked again under both guards: a lock that ran while Argon2 did, or
+    // another open that got here first. Dropping what was opened releases its
+    // profile lock (a profile just created stays on disk, as it should).
+    if !epoch.current() {
+        return Err(ssh_manager::PROFILE_CLOSING_MSG.into());
+    }
+    if conn_guard.is_some() || vault_guard.is_some() {
+        return Err(PROFILE_OPEN_MSG.into());
+    }
     *conn_guard = Some(conn);
     *vault_guard = Some(vault);
     Ok(())
@@ -3796,9 +4316,13 @@ async fn create_profile(
     app_handle: tauri::AppHandle,
     state: tauri::State<'_, DbState>,
     settings: tauri::State<'_, SharedSettings>,
+    ssh: tauri::State<'_, SshState>,
     name: String,
     password: String,
 ) -> Result<(), String> {
+    let epoch = ssh.epoch();
+    // Wiped on every return; the open wipes what it is handed.
+    let mut password = Zeroizing::new(password);
     validate_profile_name(&name)?;
     if password.is_empty() {
         return Err("Password cannot be empty".into());
@@ -3808,9 +4332,10 @@ async fn create_profile(
     if path.exists() {
         return Err(format!("Profile '{}' already exists", name));
     }
+    refuse_another_open_profile(&state, &path)?;
     *state.active_profile.lock().map_err(|_| "[STATE] LOCK_FAILED")? = Some(name);
     // A new vault is written to disk (encrypted) before this returns.
-    open_profile_into_state(&state, path, password, OpenMode::CreateOnly).await?;
+    open_profile_into_state(&state, &epoch, path, std::mem::take(&mut *password), OpenMode::CreateOnly).await?;
     load_monitor_settings(&state, &settings).await;
     Ok(())
 }
@@ -6057,16 +6582,15 @@ fn decode_login_key(
     }
 }
 
-/// OS-level TCP keepalive on an SSH transport socket. Complements the SSH
-/// protocol keepalive (`keepalive_interval` below): russh 0.40 has no
-/// `keepalive_max`, so an unanswered protocol keepalive never tears the
-/// connection down — but with TCP keepalive the kernel itself probes an idle
-/// peer (30s idle, then every 10s) and errors the socket when the peer is
-/// truly gone, which russh's run loop surfaces as `is_closed()`. That gives
-/// dead-link detection during long-idle periods without any SSH traffic, and
-/// keeps NAT/firewall mappings warm on flaky consumer networks. Best-effort:
-/// failure to set it is never a reason to abort a connect. (`with_retries`
-/// is deliberately not used — socket2 doesn't support it on Windows.)
+/// OS-level TCP keepalive on an SSH transport socket: after 30 s idle the
+/// kernel probes the peer every 10 s (as many times as the system's own probe
+/// count) and errors the socket when the peer is truly gone, which russh's run
+/// loop surfaces as `is_closed()`; it also keeps NAT/firewall mappings warm on
+/// flaky consumer networks. It is one of three checks: russh's own keepalive
+/// every 20 s, which closes the connection after 3 unanswered (set in
+/// `ssh_connect::build_ssh_client_config`; any data from the server resets the
+/// count), and the health watcher's liveness probe. Best-effort: failure to
+/// set it is never a reason to abort a connect.
 fn apply_tcp_keepalive(stream: &tokio::net::TcpStream) {
     use socket2::{SockRef, TcpKeepalive};
     let ka = TcpKeepalive::new()
@@ -6220,7 +6744,7 @@ async fn connect_jump_host(
     // dedicated SFTP/forwarding connection has none (see `allow_kbi` in
     // initiate_connection), so it is refused instead of waiting on them.
     interactive: bool,
-) -> Result<russh::client::Handle<ssh_manager::ClientHandler>, ConnectFailure> {
+) -> Result<(russh::client::Handle<ssh_manager::ClientHandler>, ssh_connect::KillGuard), ConnectFailure> {
     use tauri::Emitter;
 
     let log = |msg: &str, ty: &str| {
@@ -6257,8 +6781,10 @@ async fn connect_jump_host(
     };
     let port_u16 = checked_port(port, "Jump host port").map_err(ConnectFailure::config)?;
 
-    // 2. Direct TCP to the bastion.
+    // 2. Direct TCP to the bastion, its transport ended by `guard` (A-018):
+    //    every return below that gives the hop up drops it.
     log(&format!("Connecting to jump host {}:{}...", host, port), "info");
+    let mut guard = ssh_connect::KillGuard::new();
     let tcp = match ssh_connect::connect_tcp(&host, port_u16).await {
         Ok(s) => {
             let _ = s.set_nodelay(true);
@@ -6302,13 +6828,17 @@ async fn connect_jump_host(
         // A hop only carries the target's connection: nothing here reads these.
         channel_gate: Arc::default(),
         ended_because: Arc::default(),
+        // The hop's own budget: a jump host that opens channels is cut off (A-001).
+        unrequested: Default::default(),
+        // A hop asks for no remote forward: its forwarded channels are refused.
+        remote_forwards: None,
     };
 
     // 4. Handshake. Its clock stops while the host-key prompt is open.
-    let config = std::sync::Arc::new(ssh_connect::build_ssh_client_config(&policy));
+    let config = std::sync::Arc::new(ssh_connect::build_ssh_client_config_for(&policy, ssh_connect::ConnectionKind::JumpHop));
     log("Jump host: SSH handshake...", "info");
     let connect_res = ssh_connect::handshake_within(
-        russh::client::connect_stream(config, tcp, handler),
+        russh::client::connect_stream(config, guard.wrap(tcp), handler),
         ssh_connect::HANDSHAKE_BUDGET,
         ssh_connect::AFTER_PROMPT_GRACE,
         prompt_rx,
@@ -6378,7 +6908,7 @@ async fn connect_jump_host(
     match result {
         Ok(()) => {
             log("Jump host authenticated.", "success");
-            Ok(session)
+            Ok((session, guard))
         }
         Err(failure) => {
             let target = format!("jump host {}:{}", host, port);
@@ -6462,8 +6992,9 @@ async fn teardown_connection_key(state: &SshState, mirrors: &MirrorMap, key: &st
     // a no-op; it keeps the rule "a key's teardown ends its live edits".
     state.live_edits.stop_session(key, live_edit::StopReason::Disconnected);
     // Ended explicitly: a channel something still holds would keep it up.
-    let ended: Vec<_> = removed.into_iter().chain(removed_jump.map(|h| Arc::new(tokio::sync::Mutex::new(h)))).collect();
-    ssh_connect::close_handles(ended, ssh_connect::CLOSE_TIMEOUT).await;
+    // The jump host after the connection, whose goodbye goes out through it.
+    let hops: Vec<_> = removed_jump.map(|h| Arc::new(ssh_connect::Conn::new(h))).into_iter().collect();
+    ssh_connect::close_targets_then_hops(removed.into_iter().collect(), hops, ssh_connect::CLOSE_TIMEOUT).await;
 }
 
 #[tauri::command]
@@ -6593,9 +7124,11 @@ async fn initiate_connection(
     state.info_probes.lock().await.remove(&session_id);
     // The connection being replaced is ended explicitly (in the background):
     // anything still holding one of its channels would otherwise keep it up.
-    let replaced: Vec<_> = stale.into_iter().chain(stale_jump.map(|h| Arc::new(Mutex::new(h)))).collect();
-    if !replaced.is_empty() {
-        tauri::async_runtime::spawn(ssh_connect::close_handles(replaced, ssh_connect::CLOSE_TIMEOUT));
+    // Its jump host after it, so its goodbye can go out through the hop.
+    let replaced: Vec<_> = stale.into_iter().collect();
+    let replaced_hop: Vec<_> = stale_jump.map(|h| Arc::new(ssh_connect::Conn::new(h))).into_iter().collect();
+    if !replaced.is_empty() || !replaced_hop.is_empty() {
+        tauri::async_runtime::spawn(ssh_connect::close_targets_then_hops(replaced, replaced_hop, ssh_connect::CLOSE_TIMEOUT));
     }
 
     dev_log!("[BACKEND] No duplicates found. Registering oneshot channel and spawning connection worker...");
@@ -6894,6 +7427,11 @@ async fn initiate_connection(
     // what a plain close means (`ConnectionEnd::by_server`).
     let ended_because: Arc<std::sync::Mutex<Option<ssh_connect::ConnectionEnd>>> = Arc::default();
     let direct_tcp = jump_host_id.is_none() && !matches!(proxy_type.as_str(), "socks5" | "http");
+    // What ends this connection's transport (A-018): held by the attempt below
+    // (every return that gives it up drops it, which ends the transport), then
+    // by its health watcher. Made before the handler, which counts remote
+    // tunnels' channels against what the transport writes.
+    let mut transport_guard = ssh_connect::KillGuard::new();
 
     let handler = ssh_manager::ClientHandler {
         app: app.clone(),
@@ -6914,6 +7452,8 @@ async fn initiate_connection(
         legacy_algorithms: policy.legacy,
         channel_gate: Arc::clone(&channel_gate),
         ended_because: Arc::clone(&ended_because),
+        unrequested: Default::default(),
+        remote_forwards: Some(ssh_connect::StalledForwards::new(transport_guard.writes())),
     };
 
     let cleanup_nonce = connect_nonce.clone();
@@ -7015,10 +7555,14 @@ async fn initiate_connection(
         // in `jump_handle_holder` so it lives through the target handshake; on
         // success it moves into `state_jump_connections` for the session's life.
         let mut jump_handle_holder: Option<russh::client::Handle<ssh_manager::ClientHandler>> = None;
+        // The bastion's transport guard: kept by this attempt, then by the
+        // health watcher (A-018); dropped with the attempt otherwise.
+        let mut jump_guard_holder: Option<ssh_connect::KillGuard> = None;
         let stream_res: Result<Box<dyn AsyncStream>, ConnectFailure> = if let Some(jid) = jump_host_id {
             emit_log(&format!("ProxyJump: routing through jump host (server id {})...", jid), "info");
             match connect_jump_host(&app, &db_for_jump, &fp_txs_clone, &kbi_txs_clone, &session_id_clone, jid, allow_kbi).await {
-                Ok(jump_handle) => {
+                Ok((jump_handle, jump_guard)) => {
+                    jump_guard_holder = Some(jump_guard);
                     // Originator address is cosmetic (logged by the bastion); the
                     // pair below is what OpenSSH sends for a -J hop. Bounded: a
                     // bastion that never answers must not hang the attempt.
@@ -7165,10 +7709,13 @@ async fn initiate_connection(
 
         emit_log("Starting SSH Handshake and establishing secure session...", "info");
         // Config (keepalive, windows, algorithm negotiation): see
-        // ssh_connect::build_ssh_client_config for the full rationale.
-        let config = Arc::new(ssh_connect::build_ssh_client_config(&policy));
+        // ssh_connect::build_ssh_client_config for the full rationale. A
+        // dedicated `::sftp` connection gets the wide window: it carries
+        // only SFTP channels, always read.
+        let kind = if session_id_clone.ends_with("::sftp") { ssh_connect::ConnectionKind::Sftp } else { ssh_connect::ConnectionKind::Shared };
+        let config = Arc::new(ssh_connect::build_ssh_client_config_for(&policy, kind));
 
-        let connect_future = client::connect_stream(config, StreamWrapper(stream), handler);
+        let connect_future = client::connect_stream(config, transport_guard.wrap(StreamWrapper(stream)), handler);
 
         // The handshake's clock stops while the host-key prompt waits for the
         // user (F-026): the prompt has its own 90 s bound.
@@ -7217,7 +7764,7 @@ async fn initiate_connection(
 
                 match auth {
                     Ok(()) => {
-                        let session_arc = Arc::new(Mutex::new(session));
+                        let session_arc = Arc::new(ssh_connect::Conn::new(session));
                         // "Still wanted?" registration guard. The handshake can
                         // take up to ~15s (longer via proxy/jump). If, meanwhile,
                         // a reconnect for this key bumped the generation or a
@@ -7480,6 +8027,16 @@ async fn initiate_connection(
                         let state_specs_w = Arc::clone(&state_session_tunnel_specs);
                         let targets_w = Arc::clone(&session_forwarded_targets);
                         let my_gen = connect_generation;
+                        // The transports' guards (A-018): a connection found
+                        // lost that wrote nothing since its failing probe began
+                        // (a key exchange the server holds up: russh writes
+                        // nothing then) is ended at once, one that still writes
+                        // once it goes quiet; any other, once the watcher stops
+                        // watching, when its transport has ended on its own
+                        // (its goodbye sent) or at AFTER_WATCH_BOUND.
+                        let target_writes = transport_guard.writes();
+                        let mut target_guard_w = Some(transport_guard);
+                        let mut jump_guard_w = jump_guard_holder.take();
                         tauri::async_runtime::spawn(async move {
                             // Two-tier liveness check:
                             //   - Every 2s: cheap is_closed() poll. Catches TCP
@@ -7505,6 +8062,8 @@ async fn initiate_connection(
                             let probe_every: u32 = if sid_w.contains("::") { 30 } else { 15 };
                             let mut tick: u32 = 0;
                             let mut probe_strikes: u8 = 0;
+                            // What the transport had written when the last probe began.
+                            let mut written_at_probe: u64 = 0;
                             loop {
                                 tokio::time::sleep(Duration::from_secs(2)).await;
                                 tick = tick.wrapping_add(1);
@@ -7530,19 +8089,17 @@ async fn initiate_connection(
                                     None => break, // explicit disconnect — quiet
                                 };
 
-                                let is_closed = {
-                                    let h = handle_arc.lock().await;
-                                    h.is_closed()
-                                };
-
+                                let is_closed = handle_arc.is_closed();
                                 let mut dead = is_closed;
 
                                 if !dead && tick % probe_every == 0 {
-                                    // Active probe: holds the handle lock for
-                                    // the round trip, at most 10s — generous
-                                    // enough that a congested-but-alive link
-                                    // doesn't strike out spuriously. Only no
-                                    // answer at all is a strike.
+                                    // Active probe: waits for the reply, at
+                                    // most 10s — generous enough that a
+                                    // congested-but-alive link doesn't strike
+                                    // out spuriously, and for nothing else on
+                                    // the connection (A-004). Only no answer
+                                    // at all is a strike.
+                                    written_at_probe = target_writes.bytes();
                                     if ssh_connect::probe_alive(&handle_arc, ssh_connect::PROBE_TIMEOUT).await {
                                         probe_strikes = 0;
                                     } else {
@@ -7595,8 +8152,8 @@ async fn initiate_connection(
                                 if dead {
                                     // Re-check generation + verify OUR handle is
                                     // still the registered one before tearing
-                                    // anything down. A slow probe holds the handle
-                                    // lock up to 10s; during that window a manual
+                                    // anything down. A slow probe takes up to
+                                    // 10s; during that window a manual
                                     // reconnect / auto-retry can bump the
                                     // generation and register a fresh, healthy
                                     // connection. Without this guard we'd remove
@@ -7605,6 +8162,10 @@ async fn initiate_connection(
                                     {
                                         let g = state_gen_w.lock().await;
                                         if g.get(&sid_w).copied().unwrap_or(0) != my_gen {
+                                            // Replaced meanwhile: whoever did it
+                                            // stops what runs on it, then says
+                                            // goodbye; its transport is ended
+                                            // below, once gone or at the bound.
                                             break;
                                         }
                                     }
@@ -7618,9 +8179,28 @@ async fn initiate_connection(
                                     .await;
                                     let jump = match lost {
                                         ssh_connect::Lost::Removed(jump) => jump,
-                                        // Superseded by a fresh connection: leave it be.
+                                        // Superseded by a fresh connection: leave it
+                                        // be (ended below, as above).
                                         ssh_connect::Lost::Superseded => break,
                                     };
+                                    // Nothing written since the failing probe began:
+                                    // a key exchange the server holds up (A-018), on
+                                    // which nothing below could make progress anyway.
+                                    // End it now, so the stops below do not wait on
+                                    // it. A connection still writing (a busy link the
+                                    // probe misjudged, a dead network filling its
+                                    // socket, a server that got Solanum to write part
+                                    // of a key exchange it then holds) is ended once it
+                                    // has written nothing for QUIET_BOUND, alongside
+                                    // the stops, or at AFTER_WATCH_BOUND: a busy one
+                                    // keeps its transfers meanwhile.
+                                    if let Some(guard) = target_guard_w.take() {
+                                        if is_closed || target_writes.bytes() == written_at_probe {
+                                            drop(guard);
+                                        } else {
+                                            tauri::async_runtime::spawn(ssh_connect::end_when_quiet(guard, ssh_connect::QUIET_BOUND, ssh_connect::AFTER_WATCH_BOUND));
+                                        }
+                                    }
                                     state_sftp_w.lock().await.remove(&sid_w);
                                     // Tear down all tunnels bound to this
                                     // session so their listeners release the
@@ -7683,13 +8263,35 @@ async fn initiate_connection(
                                         }),
                                     );
                                     // The bastion's connection goes with the session
-                                    // it carried (R-004), after the window has heard.
+                                    // it carried (R-004), after the window has heard;
+                                    // its transport once its goodbye went out.
                                     if let Some(jump) = jump {
-                                        ssh_connect::close_handles(vec![Arc::new(tokio::sync::Mutex::new(jump))], ssh_connect::CLOSE_TIMEOUT).await;
+                                        ssh_connect::close_handles(vec![Arc::new(ssh_connect::Conn::new(jump))], ssh_connect::CLOSE_TIMEOUT).await;
+                                    }
+                                    if let Some(guard) = jump_guard_w.take() {
+                                        ssh_connect::after_watching(guard, ssh_connect::GOODBYE_BOUND).await;
                                     }
                                     break;
                                 }
                             }
+                            // Stopped watching (Disconnect, a lock, a reconnect,
+                            // the connection found replaced): each transport is
+                            // ended once it has gone on its own, its goodbye
+                            // sent, or at the bound (A-018).
+                            let target = target_guard_w.take();
+                            let jump = jump_guard_w.take();
+                            tokio::join!(
+                                async move {
+                                    if let Some(guard) = target {
+                                        ssh_connect::after_watching(guard, ssh_connect::AFTER_WATCH_BOUND).await;
+                                    }
+                                },
+                                async move {
+                                    if let Some(guard) = jump {
+                                        ssh_connect::after_watching(guard, ssh_connect::AFTER_WATCH_BOUND).await;
+                                    }
+                                },
+                            );
                         });
                     },
                     Err(failure) => {
@@ -7810,7 +8412,7 @@ fn tunnel_events(app: &tauri::AppHandle) -> tunnel::TunnelEvents {
 async fn resolve_tunnel_transport(
     state: &SshState,
     session_id: &str,
-) -> Result<(Arc<tokio::sync::Mutex<russh::client::Handle<ssh_manager::ClientHandler>>>, tunnel::ForwardedTargets), String> {
+) -> Result<(Arc<ssh_connect::Conn<ssh_manager::ClientHandler>>, tunnel::ForwardedTargets), String> {
     let fwd_key = format!("{}::fwd", session_id);
     let (primary, dedicated) = {
         let conns = state.connections.lock().await;
@@ -7845,7 +8447,7 @@ async fn resolve_tunnel_transport(
 async fn start_tunnel_specs_on(
     app: &tauri::AppHandle,
     sid: &str,
-    handle: &Arc<tokio::sync::Mutex<russh::client::Handle<ssh_manager::ClientHandler>>>,
+    handle: &Arc<ssh_connect::Conn<ssh_manager::ClientHandler>>,
     targets: &tunnel::ForwardedTargets,
     tunnels: &Arc<tokio::sync::Mutex<std::collections::HashMap<String, tunnel::ActiveTunnel>>>,
     specs_map: &Arc<tokio::sync::Mutex<std::collections::HashMap<String, Vec<tunnel::TunnelSpec>>>>,
@@ -8423,7 +9025,7 @@ async fn end_session(state: &SshState, mirrors: &MirrorMap, session_id: &str) {
     state.info_probes.lock().await.remove(&session_id);
     // Drop any ProxyJump bastion handle for this session — closes the jump
     // connection once the target it was carrying is gone.
-    ended.extend(state.jump_connections.lock().await.remove(&session_id).map(|h| Arc::new(tokio::sync::Mutex::new(h))));
+    let hops: Vec<_> = state.jump_connections.lock().await.remove(&session_id).map(|h| Arc::new(ssh_connect::Conn::new(h))).into_iter().collect();
     // Drop terminal tx/resize entries so a subsequent reconnect doesn't try
     // to write into a dead PTY task. Match by the exact `${session_id}-term-`
     // prefix — a `contains` here silently tears down session-10's terminals
@@ -8443,8 +9045,9 @@ async fn end_session(state: &SshState, mirrors: &MirrorMap, session_id: &str) {
         teardown_connection_key(state, mirrors, &format!("{}::fwd", session_id)).await;
     }
     // Ended explicitly: a stream or transfer that started while this ran
-    // and still holds a channel would otherwise keep the connection up.
-    ssh_connect::close_handles(ended, ssh_connect::CLOSE_TIMEOUT).await;
+    // and still holds a channel would otherwise keep the connection up. The
+    // jump host after the connection it carried, which says goodbye through it.
+    ssh_connect::close_targets_then_hops(ended, hops, ssh_connect::CLOSE_TIMEOUT).await;
 }
 
 #[tauri::command]
@@ -8479,7 +9082,7 @@ async fn disconnect_session(
 async fn end_session_after_its_last_terminal(
     app: &tauri::AppHandle,
     session_id: &str,
-    connection: &std::sync::Weak<tokio::sync::Mutex<russh::client::Handle<ssh_manager::ClientHandler>>>,
+    connection: &std::sync::Weak<ssh_connect::Conn<ssh_manager::ClientHandler>>,
 ) {
     use tauri::{Emitter, Manager};
     let state = app.state::<SshState>();
@@ -8515,8 +9118,7 @@ async fn open_terminal(app: tauri::AppHandle, state: tauri::State<'_, SshState>,
         }
     };
 
-    // Bounded, and the connection mutex is released right after the open
-    // (F-028): request_pty / request_shell below only send.
+    // Bounded (F-028); request_pty / request_shell below only send.
     let channel = ssh_connect::open_terminal_channel(&session_arc, &state.channel_gate(&session_id)).await?;
 
     // Request PTY
@@ -8595,8 +9197,8 @@ async fn ack_terminal_output(state: tauri::State<'_, SshState>, terminal_id: Str
 /// app — this command exists only for the read side that actually needed
 /// fixing. tauri-plugin-clipboard-manager talks to the OS clipboard over
 /// Tauri's own IPC instead, unaffected by any webview's clipboard permission
-/// model. Used only from Rust, same as tauri-plugin-opener's
-/// open_external_url in about.rs — no clipboard-manager:* permission is
+/// model. Used only from Rust (as about.rs's open_external_url uses the
+/// opener plugin, on Android only) — no clipboard-manager:* permission is
 /// needed in capabilities/default.json because the webview never calls the
 /// plugin directly, only this command.
 ///
@@ -8974,6 +9576,11 @@ async fn run_info_script(
 pub(crate) struct InfoProbes {
     /// Probes running at once on the session's connection.
     gate: tokio::sync::Semaphore,
+    /// The session's SFTP folder listings running at once (A-002: each is
+    /// bounded, so a slow server cannot multiply that bound by having the
+    /// window ask again). Kept here because this is the session's per-session
+    /// state every teardown already clears.
+    listings: tokio::sync::Semaphore,
     /// The live strip's previous snapshot, held from reading it to storing
     /// the next one, so two samples never diff out of order.
     live: tokio::sync::Mutex<Option<monitor::RawSnapshot>>,
@@ -8981,15 +9588,30 @@ pub(crate) struct InfoProbes {
 
 impl InfoProbes {
     const AT_ONCE: usize = 2;
+    const LISTINGS_AT_ONCE: usize = 2;
+    /// How long a listing waits for a slot before it gives up.
+    const LISTING_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
     fn new() -> Self {
-        InfoProbes { gate: tokio::sync::Semaphore::new(Self::AT_ONCE), live: tokio::sync::Mutex::new(None) }
+        InfoProbes {
+            gate: tokio::sync::Semaphore::new(Self::AT_ONCE),
+            listings: tokio::sync::Semaphore::new(Self::LISTINGS_AT_ONCE),
+            live: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// One of the session's listing slots, waited for at most `LISTING_WAIT`.
+    async fn listing_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+        tokio::time::timeout(Self::LISTING_WAIT, self.listings.acquire())
+            .await
+            .map_err(|_| "Two other folder listings of this session are still running: try again once they end".to_string())?
+            .map_err(|_| "listing cancelled".to_string())
     }
 
     /// Runs `script` once a slot is free; the wait counts in its time.
     async fn run<H: russh::client::Handler>(
         &self,
-        handle: &tokio::sync::Mutex<russh::client::Handle<H>>,
+        handle: &ssh_connect::Conn<H>,
         gate: &ssh_connect::ChannelGate,
         script: &str,
         timeout_secs: u64,
@@ -9012,7 +9634,7 @@ async fn info_probes_for(state: &SshState, session_id: &str) -> Arc<InfoProbes> 
 
 /// `run_info_script` on a given connection.
 async fn info_script_on<H: russh::client::Handler>(
-    handle: &tokio::sync::Mutex<russh::client::Handle<H>>,
+    handle: &ssh_connect::Conn<H>,
     gate: &ssh_connect::ChannelGate,
     script: &str,
     timeout_secs: u64,
@@ -9215,7 +9837,7 @@ async fn run_exec_capture(
 /// kept, read to the end so a trailing `marker` (`EXIT_MARKER`) gives the
 /// exit code even after a long output (F-072).
 async fn exec_capture_on<H: russh::client::Handler>(
-    handle: &tokio::sync::Mutex<russh::client::Handle<H>>,
+    handle: &ssh_connect::Conn<H>,
     gate: &ssh_connect::ChannelGate,
     cmd: &str,
     timeout_secs: u64,
@@ -9388,6 +10010,9 @@ struct SftpFileEntry {
 struct SftpListResult {
     current_path: String,
     entries: Vec<SftpFileEntry>,
+    /// Why the listing stopped before the server's end (A-002): the pane says
+    /// it shows only part of the folder. `None`: the whole folder.
+    truncated: Option<String>,
 }
 
 pub async fn get_sftp_session(
@@ -9397,7 +10022,182 @@ pub async fn get_sftp_session(
     sftp_session_for(&state.connections, &state.sftp_sessions, &state.channel_gates, session_id).await
 }
 
-type ConnectionMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<russh::client::Handle<ssh_manager::ClientHandler>>>>>>;
+#[cfg(test)]
+mod sftp_packet_limit_tests {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A-020: an SFTP server's packet length does not decide what Solanum
+    /// allocates. russh-sftp 3.0.0 took the length as given (up to 4 GiB,
+    /// zeroed before any payload: on a 32-bit build a failed allocation ends
+    /// the app); 3.0.1 refuses a packet past its 256 KiB limit at once and
+    /// ends the SFTP session.
+    #[tokio::test]
+    async fn an_sftp_packet_past_the_size_limit_ends_the_session_at_once() {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        let responder = tokio::spawn(async move {
+            let request = |len: u32| vec![0u8; len as usize];
+            // INIT, answered with VERSION 3 and no extensions.
+            let mut init = request(server.read_u32().await.unwrap());
+            server.read_exact(&mut init).await.unwrap();
+            server.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).await.unwrap();
+            // The next request, answered with a length of almost 2 GiB and
+            // nothing after it.
+            let mut next = request(server.read_u32().await.unwrap());
+            server.read_exact(&mut next).await.unwrap();
+            server.write_all(&0x7FFF_0000u32.to_be_bytes()).await.unwrap();
+            // The client must close its end now; 3.0.0 waited for the 2 GiB.
+            let mut byte = [0u8; 1];
+            tokio::time::timeout(Duration::from_secs(5), server.read(&mut byte)).await
+        });
+        let sftp = crate::new_sftp_session(client).await.expect("init");
+        assert!(!sftp.raw().is_closed(), "a live session is not closed (the vendored crate's accessor)");
+        sftp.set_timeout(3);
+        let answer = tokio::time::timeout(Duration::from_secs(10), sftp.canonicalize(".")).await.expect("bounded");
+        // At once: the session ended, not the request's own timeout (3.0.0's
+        // only way out).
+        assert!(matches!(&answer, Err(e) if !matches!(e, russh_sftp::client::error::Error::Timeout)), "{answer:?}");
+        let closed = responder.await.unwrap();
+        assert!(matches!(closed, Ok(Ok(0))), "the client ended the session: {closed:?}");
+        // And says so, for the cache to open a new one.
+        assert!(sftp.raw().is_closed());
+    }
+
+    /// The vendored writer task ends with the reader even while a write
+    /// waits on a channel the server no longer reads (a window it never
+    /// opens): the session then reads as closed. Without Solanum's patch to
+    /// the writer task it stayed open, and every request queued behind it.
+    #[tokio::test]
+    async fn a_session_whose_writes_are_held_up_still_ends_with_its_reader() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (stop_reading, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut init = vec![0u8; server.read_u32().await.unwrap() as usize];
+            server.read_exact(&mut init).await.unwrap();
+            server.write_all(&[0, 0, 0, 5, 2, 0, 0, 0, 3]).await.unwrap();
+            // Reads nothing more, so the client's writes fill the pipe and wait.
+            let _ = stopped.await;
+            server.write_all(&0x7FFF_0000u32.to_be_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(server);
+        });
+        let sftp = std::sync::Arc::new(crate::new_sftp_session(client).await.expect("init"));
+        sftp.set_timeout(30);
+        let long = format!("/{}", "x".repeat(2000));
+        for _ in 0..8 {
+            let (sftp, long) = (std::sync::Arc::clone(&sftp), long.clone());
+            tokio::spawn(async move {
+                let _ = sftp.canonicalize(long).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!sftp.raw().is_closed(), "writes held up, the session alive");
+        stop_reading.send(()).unwrap();
+        let ended = async {
+            while !sftp.raw().is_closed() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), ended).await.expect("the session ends with its reader");
+    }
+
+    /// A cached session that ended is taken out, so the next file action
+    /// opens a new one; a live one is kept.
+    #[tokio::test]
+    async fn a_cached_session_that_ended_is_taken_out() {
+        use crate::sftp_list::test_sftp::{serve, status};
+        let cache: crate::SftpSessionMap = std::sync::Arc::default();
+        let (live, _) = serve(&[], |r| Some(status(r.id, 4)));
+        let live = std::sync::Arc::new(crate::new_sftp_session(live).await.expect("init"));
+        cache.lock().await.insert("session-1".into(), std::sync::Arc::clone(&live));
+        assert!(crate::cached_sftp(&cache, "session-1").await.is_some(), "a live session is kept");
+        live.close().await.ok();
+        for _ in 0..100 {
+            if live.raw().is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(crate::cached_sftp(&cache, "session-1").await.is_none(), "an ended one is not handed out");
+        assert!(cache.lock().await.get("session-1").is_none(), "and is taken out");
+        // The race check's rule: a working session wins, an ended one does not.
+        assert!(crate::working_sftp(Some(&live)).is_none());
+        assert!(crate::working_sftp(None).is_none());
+        let (other, _) = serve(&[], |r| Some(status(r.id, 4)));
+        let other = std::sync::Arc::new(crate::new_sftp_session(other).await.expect("init"));
+        assert!(crate::working_sftp(Some(&other)).is_some_and(|s| std::sync::Arc::ptr_eq(&s, &other)));
+    }
+
+    /// What one listed entry costs the window is no more than `json_cost`
+    /// counts for it, every number at its largest (A-002: the byte budget
+    /// bounds the IPC JSON).
+    #[test]
+    fn json_cost_covers_a_whole_serialised_entry() {
+        for (dir, name) in [("/d", "f"), ("/a\u{1}b", "\"x\u{0}y\""), ("/漢字", "🙂")] {
+            let entry = crate::SftpFileEntry {
+                name: name.to_string(),
+                path: format!("{dir}/{name}"),
+                is_dir: false,
+                size: u64::MAX,
+                permissions: Some(u32::MAX),
+                uid: Some(u32::MAX),
+                gid: Some(u32::MAX),
+                modified: Some(u64::from(u32::MAX)),
+            };
+            let written = serde_json::to_string(&entry).unwrap().len() + 1; // the array's comma
+            assert!(written <= crate::sftp_list::json_cost(dir, name), "{name:?}: {written} > {}", crate::sftp_list::json_cost(dir, name));
+        }
+    }
+
+    /// A-002: a folder delete that meets a cut listing stops before it
+    /// deletes anything of that listing, and says why.
+    #[tokio::test]
+    async fn a_folder_delete_on_a_cut_listing_deletes_nothing() {
+        use crate::sftp_list::test_sftp::*;
+        let (stream, seen) = serve(&[], |r| match r.kind {
+            LSTAT => Some(attrs_reply(r.id, true)),
+            OPENDIR => Some(handle(r.id, "d")),
+            READDIR => Some(names(r.id, &[("f", false)])),
+            CLOSE => Some(status(r.id, 0)),
+            _ => Some(status(r.id, 0)),
+        });
+        let sftp = crate::new_sftp_session(stream).await.expect("init");
+        let err = crate::remove_remote_tree(&sftp, "/srv/solanum/big").await.unwrap_err();
+        assert!(err.contains("too large to delete"), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.contains(&REMOVE) && !seen.contains(&RMDIR), "nothing deleted");
+    }
+
+    /// A-002: folders inside folders without end stop a walk at its depth,
+    /// before anything is deleted.
+    #[tokio::test]
+    async fn a_tree_without_end_stops_the_walk_at_its_depth() {
+        use crate::sftp_list::test_sftp::*;
+        // Each folder holds one folder, listed once, then EOF; handles are
+        // short names for the folders (SFTP's 256-byte limit).
+        let mut listed = std::collections::HashSet::new();
+        let mut opened = 0u32;
+        let (stream, seen) = serve(&[], move |r| match r.kind {
+            LSTAT => Some(attrs_reply(r.id, true)),
+            OPENDIR => {
+                opened += 1;
+                Some(handle(r.id, &format!("h{opened}")))
+            }
+            READDIR if listed.insert(r.first_string()) => Some(names(r.id, &[("sub", true)])),
+            READDIR => Some(status(r.id, 1)),
+            CLOSE => Some(status(r.id, 0)),
+            _ => Some(status(r.id, 0)),
+        });
+        let sftp = crate::new_sftp_session(stream).await.expect("init");
+        let err = crate::remove_remote_tree(&sftp, "/srv/solanum/deep").await.unwrap_err();
+        assert!(err.contains("levels deep"), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.contains(&REMOVE) && !seen.contains(&RMDIR), "nothing deleted");
+        assert!(seen.iter().filter(|k| **k == OPENDIR).count() > crate::sftp_list::MAX_WALK_DEPTH);
+    }
+}
+
+type ConnectionMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<ssh_connect::Conn<ssh_manager::ClientHandler>>>>>;
 type SftpSessionMap = Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<russh_sftp::client::SftpSession>>>>;
 pub(crate) type ChannelGateMap = Arc<StdMutex<std::collections::HashMap<String, Arc<ssh_connect::ChannelGate>>>>;
 
@@ -9406,14 +10206,44 @@ pub(crate) fn channel_gate_of(gates: &ChannelGateMap, key: &str) -> Arc<ssh_conn
     gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(key).cloned().unwrap_or_default()
 }
 
+/// Every SFTP session Solanum opens, on a channel's stream. russh-sftp's
+/// default configuration: its 256 KiB packet limit is what keeps a server's
+/// packet length from sizing an allocation (A-020). One place, so the limit
+/// test covers every session.
+pub(crate) async fn new_sftp_session<S>(stream: S) -> Result<russh_sftp::client::SftpSession, russh_sftp::client::error::Error>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    russh_sftp::client::SftpSession::new(stream).await
+}
+
 /// One SFTP subsystem on a connection.
 async fn open_sftp_on<H: russh::client::Handler>(
-    handle: &tokio::sync::Mutex<russh::client::Handle<H>>,
+    handle: &ssh_connect::Conn<H>,
     gate: &ssh_connect::ChannelGate,
 ) -> Result<russh_sftp::client::SftpSession, String> {
     let channel = ssh_connect::open_feature_channel(handle, gate).await?;
     channel.request_subsystem(true, "sftp").await.map_err(|e| e.to_string())?;
-    russh_sftp::client::SftpSession::new(channel.into_stream()).await.map_err(|e| e.to_string())
+    new_sftp_session(channel.into_stream()).await.map_err(|e| e.to_string())
+}
+
+/// The cached SFTP session of `session_id`, if it still works. One that has
+/// ended (a packet past the size limit, a server that closed its side) is
+/// taken out, so the caller opens a new one, once, instead of every request
+/// failing until a reconnect.
+async fn cached_sftp(sftp_sessions: &SftpSessionMap, session_id: &str) -> Option<Arc<russh_sftp::client::SftpSession>> {
+    let mut cache = sftp_sessions.lock().await;
+    let working = working_sftp(cache.get(session_id));
+    if working.is_none() {
+        cache.remove(session_id);
+    }
+    working
+}
+
+/// The cached session, if there is one and it has not ended: the one rule
+/// `cached_sftp` and `sftp_session_for`'s race check both apply.
+fn working_sftp(cached: Option<&Arc<russh_sftp::client::SftpSession>>) -> Option<Arc<russh_sftp::client::SftpSession>> {
+    cached.filter(|s| !s.raw().is_closed()).map(Arc::clone)
 }
 
 /// `get_sftp_session` for code that holds the two maps rather than the state
@@ -9425,9 +10255,9 @@ async fn sftp_session_for(
     session_id: &str,
 ) -> Result<Arc<russh_sftp::client::SftpSession>, String> {
     // Reuse one SFTP subsystem per SSH session to avoid leaking server-side
-    // channels.
-    if let Some(s) = sftp_sessions.lock().await.get(session_id) {
-        return Ok(Arc::clone(s));
+    // channels; one that has ended is opened again below.
+    if let Some(s) = cached_sftp(sftp_sessions, session_id).await {
+        return Ok(s);
     }
 
     // Transport preference: when a dedicated `::sftp` connection exists for
@@ -9449,15 +10279,16 @@ async fn sftp_session_for(
         }
     };
 
-    // The connection mutex is held only for the bounded open (F-028); the
-    // SFTP init below has russh-sftp's own request timeout.
+    // The open is bounded (F-028); the SFTP init below has russh-sftp's own
+    // request timeout.
     let sftp = open_sftp_on(&session_arc, &*channel_gate_of(gates, &transport_key)).await?;
     let arc = Arc::new(sftp);
 
     let mut cache = sftp_sessions.lock().await;
-    if let Some(existing) = cache.get(session_id) {
-        // Another caller raced us; keep the existing one and drop ours.
-        return Ok(Arc::clone(existing));
+    // Another caller raced us: keep its session if it works, and drop ours;
+    // one that has ended is replaced by ours below.
+    if let Some(existing) = working_sftp(cache.get(session_id)) {
+        return Ok(existing);
     }
     // Guard against two races before caching: (a) a reconnect replaced/removed
     // the transport handle while we were opening the subsystem (stale handle),
@@ -9491,55 +10322,47 @@ async fn sftp_list_dir(
     session_id: String,
     path: String,
 ) -> Result<SftpListResult, String> {
+    // The session first: no per-session state is made for one that is not
+    // connected. Then two listings of a session at once (A-002); a third waits
+    // for a slot.
     let sftp = get_sftp_session(&state, &session_id).await?;
+    let probes = info_probes_for(&state, &session_id).await;
+    let _slot = probes.listing_slot().await?;
     let target_path = if path.is_empty() { ".".to_string() } else { path.clone() };
     let canonical_path = sftp.canonicalize(&target_path).await.map_err(|e| e.to_string())?;
-    
-    let mut read_dir = sftp.read_dir(&canonical_path).await.map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    while let Some(entry) = read_dir.next() {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
-        }
-        let is_dir = entry.file_type().is_dir();
-        let metadata = entry.metadata();
-        let size = metadata.size.unwrap_or(0);
-        let permissions = metadata.permissions;
-        let uid = metadata.uid;
-        let gid = metadata.gid;
-        let modified = metadata.mtime.map(|t| t as u64);
-        
-        let entry_path = if canonical_path.ends_with('/') {
-            format!("{}{}", canonical_path, name)
-        } else {
-            format!("{}/{}", canonical_path, name)
-        };
-        
-        entries.push(SftpFileEntry {
-            name,
-            path: entry_path,
-            is_dir,
-            size,
-            permissions,
-            uid,
-            gid,
-            modified,
-        });
-    }
-    
-    // Sort: directories first, then alphabetically
-    entries.sort_by(|a, b| {
-        if a.is_dir != b.is_dir {
-            b.is_dir.cmp(&a.is_dir)
-        } else {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase())
-        }
-    });
-    
+    // Within limits (A-002): the pane is told when it shows only part.
+    let listing = sftp_list::list_dir(&sftp, &canonical_path, None).await.map_err(|e| e.describe(&canonical_path))?;
+    let entries = listing
+        .entries
+        .into_iter()
+        .filter(|entry| entry.name != "." && entry.name != "..")
+        .map(|entry| {
+            let metadata = entry.metadata();
+            let path = if canonical_path.ends_with('/') {
+                format!("{}{}", canonical_path, entry.name)
+            } else {
+                format!("{}/{}", canonical_path, entry.name)
+            };
+            SftpFileEntry {
+                is_dir: entry.file_type().is_dir(),
+                size: metadata.size.unwrap_or(0),
+                permissions: metadata.permissions,
+                uid: metadata.uid,
+                gid: metadata.gid,
+                modified: metadata.mtime.map(|t| t as u64),
+                path,
+                name: entry.name,
+            }
+        })
+        .collect::<Vec<_>>();
+    // Folders first, then by name without case, as before; each name is
+    // lowered once, not at every comparison.
+    let mut entries = entries;
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     Ok(SftpListResult {
         current_path: canonical_path,
         entries,
+        truncated: listing.cut.map(|cut| cut.describe()),
     })
 }
 
@@ -9602,9 +10425,13 @@ async fn remove_remote_tree(sftp: &russh_sftp::client::SftpSession, path: &str) 
             format!("Deleted {} item(s), then could not delete {}: {}", removed, what, e)
         }
     };
-    // (folder, contents already handled): a folder is removed after what it holds.
-    let mut stack: Vec<(String, bool)> = vec![(root.to_string(), false)];
-    while let Some((dir, emptied)) = stack.pop() {
+    // Every listing of the walk shares one budget (A-002), and the walk goes
+    // no deeper than MAX_WALK_DEPTH: a server that lists without end, or
+    // folders inside folders without end, stops it with an error.
+    let mut budget = sftp_list::WalkBudget::new();
+    // (folder, contents already handled, depth): a folder is removed after what it holds.
+    let mut stack: Vec<(String, bool, usize)> = vec![(root.to_string(), false, 0)];
+    while let Some((dir, emptied, depth)) = stack.pop() {
         if emptied {
             sftp.remove_dir(&dir).await.map_err(|e| failed(&dir, &e, removed))?;
             removed += 1;
@@ -9617,8 +10444,17 @@ async fn remove_remote_tree(sftp: &russh_sftp::client::SftpSession, path: &str) 
             removed += 1;
             continue;
         }
-        stack.push((dir.clone(), true));
-        for entry in sftp.read_dir(&dir).await.map_err(|e| failed(&dir, &e, removed))? {
+        if depth > sftp_list::MAX_WALK_DEPTH {
+            return Err(failed(&dir, &sftp_list::walk_too_large(root), removed));
+        }
+        let listing = sftp_list::list_dir(sftp, &dir, Some(&mut budget)).await.map_err(|e| failed(&dir, &e.describe(root), removed))?;
+        // Part of a folder is never deleted on a cut listing: nothing of it is
+        // touched, and the error says why.
+        if let Some(cut) = listing.cut {
+            return Err(failed(&dir, &format!("the folder is too large to delete from here: {}", cut.describe()), removed));
+        }
+        stack.push((dir.clone(), true, depth));
+        for entry in listing.entries {
             let name = entry.file_name();
             if name == "." || name == ".." {
                 continue;
@@ -9630,7 +10466,7 @@ async fn remove_remote_tree(sftp: &russh_sftp::client::SftpSession, path: &str) 
             // A listing without types (some servers): the walk's lstat decides.
             let kind = entry.file_type();
             if kind.is_dir() || entry.metadata().permissions.is_none() {
-                stack.push((child, false));
+                stack.push((child, false, depth + 1));
             } else {
                 sftp.remove_file(&child).await.map_err(|e| failed(&child, &e, removed))?;
                 removed += 1;
@@ -10001,23 +10837,43 @@ async fn sftp_download_dir(
     // iteratively with an explicit stack so we don't blow the async-recursion
     // budget on pathological trees.
     let remote_root = remote_path.trim_end_matches('/').to_string();
-    let mut files: Vec<(String, String, u64)> = Vec::new(); // (remote, rel, size)
+    // (rel, size): the server path is the root and `rel`, rebuilt when it is
+    // downloaded, so a long folder path is not kept twice (A-002).
+    let mut files: Vec<(String, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
-    let mut stack: Vec<String> = vec![remote_root.clone()];
+    // Every listing of the walk shares one budget, and it goes no deeper than
+    // MAX_WALK_DEPTH (A-002); a cut listing stops it before any download.
+    let mut budget = sftp_list::WalkBudget::new();
+    let mut stack: Vec<(String, usize)> = vec![(remote_root.clone(), 0)];
 
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             emit_progress(0, total_bytes, "cancelled", None);
             return Err("cancelled".into());
         }
-        let read = match sftp.read_dir(&dir).await {
-            Ok(r) => r,
-            Err(e) => {
-                emit_progress(0, total_bytes, "error", Some(format!("read_dir {}: {}", dir, e)));
-                return Err(format!("read_dir {}: {}", dir, e));
+        let listing = if depth > sftp_list::MAX_WALK_DEPTH {
+            Err(sftp_list::walk_too_large(&remote_root))
+        } else {
+            match sftp_list::list_dir_unless(&sftp, &dir, Some(&mut budget), &|| cancel.load(Ordering::Relaxed)).await {
+                Err(sftp_list::ListError::Stopped) => {
+                    emit_progress(0, total_bytes, "cancelled", None);
+                    return Err("cancelled".into());
+                }
+                Ok(listing) => match listing.cut {
+                    Some(cut) => Err(format!("{}: the folder is too large to download from here: {}", dir, cut.describe())),
+                    None => Ok(listing),
+                },
+                Err(e) => Err(format!("read_dir {}: {}", dir, e.describe(&remote_root))),
             }
         };
-        for entry in read {
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(e) => {
+                emit_progress(0, total_bytes, "error", Some(e.clone()));
+                return Err(e);
+            }
+        };
+        for entry in listing.entries {
             let name = entry.file_name();
             if name == "." || name == ".." { continue; }
             // Skip (and count) any entry whose name isn't a plain file name on
@@ -10031,14 +10887,14 @@ async fn sftp_download_dir(
             }
             let full = format!("{}/{}", dir.trim_end_matches('/'), name);
             if entry.file_type().is_dir() {
-                stack.push(full);
+                stack.push((full, depth + 1));
             } else if entry.file_type().is_file() {
                 let size = entry.metadata().size.unwrap_or(0);
                 let rel = full.strip_prefix(&remote_root)
                     .map(|s| s.trim_start_matches('/').to_string())
                     .unwrap_or_else(|| name.clone());
                 total_bytes = total_bytes.saturating_add(size);
-                files.push((full, rel, size));
+                files.push((rel, size));
             }
             // Symlinks and other types skipped — same conservative policy
             // as the mirror module.
@@ -10075,7 +10931,8 @@ async fn sftp_download_dir(
     let mut last_report = std::time::Instant::now();
     let mut buf = vec![0u8; 256 * 1024];
 
-    for (remote_file_path, rel, size) in &files {
+    for (rel, size) in &files {
+        let remote_file_path = &format!("{}/{}", remote_root, rel);
         if cancel.load(Ordering::Relaxed) {
             emit_progress(transferred, total_bytes, "cancelled", None);
             return Err("cancelled".into());
@@ -11705,13 +12562,17 @@ async fn select_local_files() -> Result<Vec<String>, String> {
 // Backs the OS-level drag-drop-in handler: `tauri://drag-drop` only gives
 // raw paths, no metadata, so the frontend can't otherwise tell whether a
 // dropped item needs the single-file or the recursive-directory upload
-// command. A plain metadata check — no guard_local_path — is enough here:
-// this is read-only (nothing is written or exposed beyond a bool the user
-// already implied by dragging the item themselves), and the guard's own
-// root/system-path refusals would be the wrong call for a type check.
+// command. Through guard_local_path(Read) like every other local command
+// (A-008): both uploads refuse what it refuses, so no drop that could be
+// uploaded is turned away, and the page cannot ask about /proc and the like.
 #[tauri::command]
 async fn local_path_is_dir(path: String) -> Result<bool, String> {
-    let meta = std::fs::metadata(&path).map_err(|e| format!("Failed to read {}: {}", path, e))?;
+    local_path_is_dir_inner(&path)
+}
+
+fn local_path_is_dir_inner(path: &str) -> Result<bool, String> {
+    let safe = guard_local_path(path, LocalAccess::Read)?;
+    let meta = std::fs::metadata(&safe).map_err(|e| format!("Failed to read {}: {}", safe.display(), e))?;
     Ok(meta.is_dir())
 }
 
@@ -12508,14 +13369,15 @@ pub fn run() {
     // not us, and the plugin's crate isn't compiled into the Android target.
     #[cfg(not(target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_window_state::Builder::default().build());
-    // Cross-platform URL opener — Android (Intent.ACTION_VIEW), Windows
-    // (start), macOS (open), Linux (xdg-open). about.rs's open_external_url
-    // dispatches through this so the same code path works in the desktop
-    // installer AND the Android APK. Capability is granted in default.json.
-    let builder = builder.plugin(tauri_plugin_opener::init());
+    // Android only: about.rs's open_external_url hands URLs to the system
+    // (Intent.ACTION_VIEW) through it; desktop opens them itself
+    // (`child_env::open_detached`). No capability grants `opener:*`: only Rust
+    // calls it. Its click listener for `<a target="_blank">` stays off (A-007).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build());
     // Real OS clipboard access for terminal copy/paste — see the dependency
     // comment in Cargo.toml for why navigator.clipboard alone isn't enough.
-    // Cross-platform like opener above; capability granted in default.json.
+    // Only Rust calls it: no capability grants `clipboard-manager:*`.
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
     // Android: the Kotlin side (the keep-alive service), see `android`.
     #[cfg(target_os = "android")]
@@ -13017,6 +13879,18 @@ mod private_file_tests {
 #[cfg(test)]
 mod info_command_tests {
     use super::*;
+
+    /// A-002: a session's folder listings run two at a time; a third waits
+    /// until one ends.
+    #[test]
+    fn a_session_runs_two_listings_at_once() {
+        let probes = InfoProbes::new();
+        let first = probes.listings.try_acquire().expect("one");
+        let _second = probes.listings.try_acquire().expect("two");
+        assert!(probes.listings.try_acquire().is_err(), "not a third");
+        drop(first);
+        assert!(probes.listings.try_acquire().is_ok(), "once one has ended");
+    }
 
     /// F-096: the unit reaches systemctl as one word after `--`.
     #[test]

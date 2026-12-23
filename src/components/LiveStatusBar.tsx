@@ -8,12 +8,11 @@ import Sparkline from "./Sparkline";
 // snapshot: live CPU% (with a small trend graph), RAM used/total, and
 // network throughput, refreshing every second. Backed by ssh_info_live_sample
 // (lib.rs), which reuses crate::monitor's own probe script and CPU%/network
-// diff math but runs it over this session's own connection — see that
-// command's comment for why it can't just reuse monitor.rs's poller outright
-// (no ProxyJump support there).
+// diff math but runs it over this session's own connection, instead of
+// opening a connection of its own as monitor.rs's poller does.
 //
-// Self-contained auto-refresh, same shape as ProcessesTab's in this same
-// file: a `winShown` listener so a minimized app window doesn't keep
+// Self-contained auto-refresh, same shape as ProcessesTab's (InfoPanel.tsx):
+// a `winShown` listener so a minimized app window doesn't keep
 // polling over SSH, gated additionally on `visible` (the in-app Info tab
 // being the one on screen) — fixed 1s cadence, not user-configurable, to
 // match the MobaXterm status line this is modeled on.

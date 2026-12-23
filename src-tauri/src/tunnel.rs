@@ -37,8 +37,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot, Mutex, Semaphore};
 
 /// The SSH connection a tunnel rides, shared the way the app shares it. Any
-/// client handler: the app's `ClientHandler`, or a test's.
-type SshHandle<H> = Arc<Mutex<russh::client::Handle<H>>>;
+/// client handler: the app's `ClientHandler`, or a test's. Nothing a tunnel
+/// does waits for anything else on it (A-004).
+type SshHandle<H> = Arc<crate::ssh_connect::Conn<H>>;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -955,7 +956,7 @@ async fn run_local_forward<H: russh::client::Handler + 'static>(
     Ok(())
 }
 
-async fn bridge_local_to_channel<H: russh::client::Handler>(
+async fn bridge_local_to_channel<H: russh::client::Handler + 'static>(
     handle: SshHandle<H>,
     mut sock: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -1212,8 +1213,8 @@ async fn run_remote_forward<H: russh::client::Handler>(
 }
 
 /// A remote forward's start or stop is one server round trip; a server that
-/// never answers must not hold the tunnel's stop, and with it disconnect,
-/// reconnect and the health watcher, under the connection mutex (F-019).
+/// never answers must not hold up the tunnel's stop, and with it disconnect,
+/// reconnect and a lock (F-019).
 const FORWARD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -1224,17 +1225,12 @@ enum RemoteForwardError {
 }
 
 async fn request_remote_forward<H: russh::client::Handler>(
-    handle: &Mutex<russh::client::Handle<H>>,
+    conn: &crate::ssh_connect::Conn<H>,
     bind_addr: &str,
     port: u32,
     limit: Duration,
 ) -> Result<u32, RemoteForwardError> {
-    // The bound covers the wait for the connection mutex too.
-    let request = async {
-        let h = handle.lock().await;
-        h.tcpip_forward(bind_addr, port).await
-    };
-    match tokio::time::timeout(limit, request).await {
+    match tokio::time::timeout(limit, conn.tcpip_forward(bind_addr, port)).await {
         Ok(Ok(port)) => Ok(port),
         Ok(Err(russh::Error::RequestDenied)) => Err(RemoteForwardError::Refused),
         Ok(Err(e)) => Err(RemoteForwardError::Failed(e)),
@@ -1245,19 +1241,15 @@ async fn request_remote_forward<H: russh::client::Handler>(
 /// Asks the server to stop listening; skipped when the connection is already
 /// closed. Returns whether the server confirmed it in time.
 async fn cancel_remote_forward<H: russh::client::Handler>(
-    handle: &Mutex<russh::client::Handle<H>>,
+    conn: &crate::ssh_connect::Conn<H>,
     bind_addr: &str,
     port: u32,
     limit: Duration,
 ) -> bool {
-    let cancel = async {
-        let h = handle.lock().await;
-        if h.is_closed() {
-            return false;
-        }
-        h.cancel_tcpip_forward(bind_addr, port).await.is_ok()
-    };
-    tokio::time::timeout(limit, cancel).await.unwrap_or(false)
+    if conn.is_closed() {
+        return false;
+    }
+    matches!(tokio::time::timeout(limit, conn.cancel_tcpip_forward(bind_addr, port)).await, Ok(Ok(())))
 }
 
 /// What a client handler does with a `forwarded-tcpip` channel the server
@@ -1339,73 +1331,64 @@ async fn bridge_forwarded_channel(
     }
 }
 
-/// Hard ceiling on a single `channel_open_direct_tcpip`. russh awaits the
-/// server's CHANNEL_OPEN_CONFIRMATION with no timeout of its own, and we hold
-/// the shared handle mutex across that await — so when the SSH transport is
-/// silently wedged (a network blip the kernel/russh hasn't yet surfaced as a
-/// close) ONE new connection's open parks forever WHILE HOLDING THE HANDLE
-/// LOCK. That freezes the health watcher (its `is_closed()` poll and its active
-/// probe both take the same lock), so the session is never declared dead, never
-/// auto-reconnects, and the bridge task's permit never frees — the exact
-/// "tunnel dead, UI still green, only a manual restart brings it back" report.
-/// Bounding the open releases the lock (and the permit) within this window: the
-/// watcher runs again and, if the link is truly gone, its own probe strikes out
-/// and triggers a reconnect; if the link recovered, the next connection just
-/// succeeds. A real open completes in one round-trip (milliseconds), so 10s
-/// never trips a healthy link.
+/// Hard ceiling on a single `channel_open_direct_tcpip`. russh waits for the
+/// server's CHANNEL_OPEN_CONFIRMATION with no timeout of its own, so on a
+/// transport that is silently wedged (a network blip the kernel has not yet
+/// surfaced as a close) an open would wait forever, and the bridge task's
+/// permit with it. A real open completes in one round trip (or the time the
+/// server takes to reach the target), so 10 s does not trip a healthy link.
+/// Opens wait for nothing else on the connection: a tunnel's connections open
+/// side by side, as `ssh -D` and `ssh -L` open them (A-004); one given up on
+/// goes on in the background and is closed if it comes (`Conn::open_direct_tcpip`).
 const CHANNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Open a `direct-tcpip` channel through the SSH session, with ONE quick
-/// retry on transient failure. Modern browsers fire bursts of channel-open
+/// retry after a refusal. Modern browsers fire bursts of channel-open
 /// requests (preconnect pools, image sprites, prefetch) and some SSH
 /// servers temporarily refuse new channels under that load with a
 /// transport-shaped error even though the session itself is healthy. A
 /// 120ms backoff + single retry papers over those without holding the
-/// caller noticeably longer. Falls back to the original error on the
-/// second failure. Every open is bounded by CHANNEL_OPEN_TIMEOUT — see there
-/// for why an unbounded open is the root of the silent-tunnel-death bug.
-async fn open_channel_with_retry<H: russh::client::Handler>(
-    handle: &Mutex<russh::client::Handle<H>>,
+/// caller noticeably longer; the second attempt's error is the one
+/// returned. An open that times out is not tried again: it goes on waiting
+/// in the background (and is closed if it comes), and a second would only
+/// wait beside it, taking another of the connection's
+/// `MAX_WAITING_DIRECT_OPENS`. Every wait is bounded by CHANNEL_OPEN_TIMEOUT —
+/// see there for why an unbounded open is the root of the silent-tunnel-death
+/// bug.
+async fn open_channel_with_retry<H: russh::client::Handler + 'static>(
+    handle: &SshHandle<H>,
     target_host: &str,
     target_port: u32,
     peer_ip: &str,
     peer_port: u32,
 ) -> Result<russh::Channel<russh::client::Msg>, String> {
-    let first = {
-        let h = handle.lock().await;
-        tokio::time::timeout(
-            CHANNEL_OPEN_TIMEOUT,
-            h.channel_open_direct_tcpip(target_host.to_string(), target_port,
-                                        peer_ip.to_string(), peer_port),
-        ).await
-    };
-    let first_err: String = match first {
-        Ok(Ok(c)) => return Ok(c),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => format!("channel open timed out after {:?}", CHANNEL_OPEN_TIMEOUT),
+    open_channel_with_retry_within(handle, (target_host, target_port), (peer_ip, peer_port), CHANNEL_OPEN_TIMEOUT).await
+}
+
+async fn open_channel_with_retry_within<H: russh::client::Handler + 'static>(
+    handle: &SshHandle<H>,
+    target: (&str, u32),
+    peer: (&str, u32),
+    limit: Duration,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    use crate::ssh_connect::DirectOpenError;
+    let first_err: String = match handle.open_direct_tcpip(target, peer, limit).await {
+        Ok(c) => return Ok(c),
+        Err(DirectOpenError::Failed(e)) => e.to_string(),
+        // Not retried: a timed-out open still waits, and past the limit
+        // another would only be refused too.
+        Err(e @ (DirectOpenError::TimedOut(_) | DirectOpenError::TooMany)) => return Err(e.to_string()),
     };
     // Don't retry if the session is gone — wasted round-trip and the
     // user is about to see the disconnect banner anyway.
-    let still_alive = {
-        let h = handle.lock().await;
-        !h.is_closed()
-    };
-    if !still_alive {
+    if handle.is_closed() {
         return Err(first_err);
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let second = {
-        let h = handle.lock().await;
-        tokio::time::timeout(
-            CHANNEL_OPEN_TIMEOUT,
-            h.channel_open_direct_tcpip(target_host.to_string(), target_port,
-                                        peer_ip.to_string(), peer_port),
-        ).await
-    };
-    match second {
-        Ok(Ok(c)) => Ok(c),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("channel open timed out after {:?} (retry)", CHANNEL_OPEN_TIMEOUT)),
+    match handle.open_direct_tcpip(target, peer, limit).await {
+        Ok(c) => Ok(c),
+        Err(e @ DirectOpenError::TimedOut(_)) => Err(format!("{e} (retry)")),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -1479,7 +1462,7 @@ async fn read_exact_by(
 /// Anything else (control bytes, unknown SOCKS versions) gets a clean log
 /// line and the connection closes; we don't try to autodetect TLS or other
 /// raw bytes because there's no useful action we could take with them.
-async fn handle_dynamic_client<H: russh::client::Handler>(
+async fn handle_dynamic_client<H: russh::client::Handler + 'static>(
     handle: SshHandle<H>,
     mut sock: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -1519,7 +1502,7 @@ async fn handle_dynamic_client<H: russh::client::Handler>(
 /// URI form (`GET http://host/path HTTP/1.1`) for plain HTTP. The first
 /// byte of the method was already consumed by the dispatcher and is passed
 /// in so we can stitch it back when reading the request line.
-async fn handle_http_proxy<H: russh::client::Handler>(
+async fn handle_http_proxy<H: russh::client::Handler + 'static>(
     handle: SshHandle<H>,
     mut sock: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -1564,12 +1547,14 @@ async fn handle_http_proxy<H: russh::client::Handler>(
             &handle, &host, port as u32,
             &peer.ip().to_string(), peer.port() as u32,
         ).await;
-        let channel = match channel {
+        let mut stream = match channel {
             Ok(c) => {
+                // A stream first: dropped by a failed reply, it closes the channel.
+                let stream = c.into_stream();
                 sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .await
                     .map_err(|e| format!("http connect reply: {}", e))?;
-                c
+                stream
             }
             Err(e) => {
                 let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
@@ -1579,7 +1564,6 @@ async fn handle_http_proxy<H: russh::client::Handler>(
             }
         };
 
-        let mut stream = channel.into_stream();
         let _ = pump_bidirectional(&mut sock, &mut stream).await;
         ctx.log("info", "close",
                  Some(target_full), Some(peer.to_string()), None);
@@ -1793,7 +1777,7 @@ fn parse_absolute_uri(uri: &str) -> Option<(String, u16, String)> {
 /// been consumed by handle_socks. Format: VN(consumed) CD(1) DSTPORT(2)
 /// DSTIP(4) USERID(null-terminated). If DSTIP is 0.0.0.X (SOCKS4a marker),
 /// the hostname follows USERID, also null-terminated.
-async fn handle_socks4<H: russh::client::Handler>(
+async fn handle_socks4<H: russh::client::Handler + 'static>(
     handle: SshHandle<H>,
     mut sock: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -1839,13 +1823,15 @@ async fn handle_socks4<H: russh::client::Handler>(
         &peer.ip().to_string(), peer.port() as u32,
     ).await;
 
-    let channel = match channel {
+    let mut stream = match channel {
         Ok(c) => {
+            // A stream first: dropped by a failed reply, it closes the channel.
+            let stream = c.into_stream();
             // 0x5A = request granted.
             sock.write_all(&[0x00, 0x5A, hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]])
                 .await
                 .map_err(|e| format!("socks4 reply: {}", e))?;
-            c
+            stream
         }
         Err(e) => {
             let _ = sock.write_all(&[0x00, 0x5B, hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6]]).await;
@@ -1855,7 +1841,6 @@ async fn handle_socks4<H: russh::client::Handler>(
         }
     };
 
-    let mut stream = channel.into_stream();
     let _ = pump_bidirectional(&mut sock, &mut stream).await;
     ctx.log("info", "close",
              Some(target_full), Some(peer.to_string()), None);
@@ -1885,7 +1870,7 @@ async fn read_until_nul(sock: &mut tokio::net::TcpStream, max: usize, deadline: 
 /// protocol doesn't have a separate version). Anything else gets a clean
 /// error reply and the connection closes. The leading version byte was
 /// already consumed by `handle_socks`.
-async fn handle_socks5<H: russh::client::Handler>(
+async fn handle_socks5<H: russh::client::Handler + 'static>(
     handle: SshHandle<H>,
     mut sock: tokio::net::TcpStream,
     peer: SocketAddr,
@@ -1968,14 +1953,16 @@ async fn handle_socks5<H: russh::client::Handler>(
         &peer.ip().to_string(), peer.port() as u32,
     ).await;
 
-    let channel = match channel {
+    let mut stream = match channel {
         Ok(c) => {
+            // A stream first: dropped by a failed reply, it closes the channel.
+            let stream = c.into_stream();
             // 0x00 = success. The bound address fields are filled with zeros —
             // most SOCKS clients ignore them.
             sock.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await
                 .map_err(|e| format!("write reply: {}", e))?;
-            c
+            stream
         }
         Err(e) => {
             // 0x05 = connection refused (best general-purpose code)
@@ -1986,7 +1973,6 @@ async fn handle_socks5<H: russh::client::Handler>(
         }
     };
 
-    let mut stream = channel.into_stream();
     let _ = pump_bidirectional(&mut sock, &mut stream).await;
     ctx.log("info", "close",
              Some(target_full), Some(peer.to_string()), None);
@@ -2166,7 +2152,7 @@ mod tunnel_tests {
     }
 
     /// A server that never answers cancel-tcpip-forward: the stop gives up
-    /// within the bound and the connection mutex is free again.
+    /// within the bound.
     #[tokio::test]
     async fn cancelling_a_remote_forward_is_bounded() {
         use crate::ssh_test_server::*;
@@ -2175,12 +2161,11 @@ mod tunnel_tests {
         let config = std::sync::Arc::new(crate::ssh_connect::build_ssh_client_config(&Default::default()));
         let mut h = russh::client::connect_stream(config, served.stream, handler).await.unwrap();
         assert!(h.authenticate_password(USER, PASSWORD).await.unwrap().success());
-        let h = tokio::sync::Mutex::new(h);
+        let h = crate::ssh_connect::Conn::new(h);
         super::request_remote_forward(&h, "127.0.0.1", 4000, Duration::from_secs(2)).await.expect("forward set up");
         let started = Instant::now();
         assert!(!super::cancel_remote_forward(&h, "127.0.0.1", 4000, Duration::from_millis(300)).await);
         assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(h.try_lock().is_ok());
     }
 
     // --- Tunnels on a connection to the in-process SSH server ---
@@ -2198,7 +2183,7 @@ mod tunnel_tests {
     }
 
     struct Rig {
-        handle: Arc<tokio::sync::Mutex<russh::client::Handle<TestClient>>>,
+        handle: Arc<crate::ssh_connect::Conn<TestClient>>,
         seen: Arc<StdMutex<Seen>>,
         targets: ForwardedTargets,
         map: TunnelMap,
@@ -2313,6 +2298,48 @@ mod tunnel_tests {
         let mut inbound = rig.connect_from_server(4000).await.expect("channel accepted");
         assert_eq!(round_trip(&mut inbound, b"from outside").await, b"from outside");
         assert!(eventually(|| rig.state(&id).is_some_and(|s| s.conns_total == 1)).await);
+    }
+
+    // --- nothing a tunnel does waits for anything else (A-004) ---
+
+    /// A tunnel's connections open side by side: five opens the server holds
+    /// all reach it before any is answered (one at a time, only the first
+    /// did), and once answered each channel carries its own bytes.
+    #[tokio::test]
+    async fn a_tunnels_opens_wait_for_one_another_no_longer() {
+        let (release, held) = tokio::sync::watch::channel(false);
+        let (conn, seen) = crate::ssh_test_server::logged_in(Script { direct_held_until: Some(held), ..Script::default() }).await;
+        let opens: Vec<_> = (0..5u32)
+            .map(|i| {
+                let conn = Arc::clone(&conn);
+                tokio::spawn(async move { super::open_channel_with_retry(&conn, "intranet", 80 + i, "127.0.0.1", 50000 + i).await })
+            })
+            .collect();
+        assert!(eventually(|| seen.lock().unwrap().direct.len() == 5).await, "the opens waited for one another: {:?}", seen.lock().unwrap().direct);
+        release.send(true).unwrap();
+        for (i, open) in opens.into_iter().enumerate() {
+            let mut stream = open.await.unwrap().expect("opened").into_stream();
+            let data = format!("connection {i}");
+            assert_eq!(round_trip(&mut stream, data.as_bytes()).await, data.as_bytes());
+        }
+    }
+
+    /// A session channel the server never confirms holds up only the next
+    /// session channel: a tunnel's open and a remote forward's request go
+    /// through meanwhile.
+    #[tokio::test]
+    async fn a_session_open_on_its_way_holds_up_no_tunnel() {
+        let (conn, seen) = crate::ssh_test_server::logged_in(Script { sessions: crate::ssh_test_server::Sessions::Stall, ..Script::default() }).await;
+        let stalled = Arc::clone(&conn);
+        tokio::spawn(async move { crate::ssh_connect::open_session_channel(&stalled).await });
+        assert!(eventually(|| seen.lock().unwrap().session_opens == 1).await);
+        let in_time = Duration::from_secs(3);
+        let open = super::open_channel_with_retry_within(&conn, ("intranet", 80), ("127.0.0.1", 50000), Duration::from_secs(2));
+        let channel = tokio::time::timeout(in_time, open).await.expect("the tunnel's open waited for the session open").expect("opened");
+        assert_eq!(round_trip(&mut channel.into_stream(), b"past it").await, b"past it");
+        let forward = super::request_remote_forward(&conn, "127.0.0.1", 4000, Duration::from_secs(2));
+        let forward = tokio::time::timeout(in_time, forward).await.expect("the forward request waited for the session open");
+        assert!(forward.is_ok(), "{forward:?}");
     }
 
     /// A local service that echoes and says when its (single) connection closed.

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.94"
 name = "ironrdp-session"
-version = "0.13.0"
+version = "0.15.0"
 authors = [
     "Devolutions Inc. <infos@devolutions.net>",
     "Teleport <goteleport.com>",
@@ -24,7 +24,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "State machines to drive an RDP session"
+description = "State machines to drive an RDP client session"
 homepage = "https://github.com/Devolutions/IronRDP"
 readme = "README.md"
 keywords = [
@@ -46,9 +46,14 @@ qoi = [
     "dep:qoicoubeh",
     "ironrdp-pdu/qoi",
 ]
-qoiz = [
-    "dep:zstd-safe",
+qoiz = ["qoiz-zstd"]
+qoiz-zrip = [
     "qoi",
+    "dep:zrip",
+]
+qoiz-zstd = [
+    "qoi",
+    "dep:zstd-safe",
 ]
 
 [lib]
@@ -58,35 +63,39 @@ test = false
 doctest = false
 
 [dependencies.ironrdp-bulk]
-version = "0.2"
+version = "0.2.0"
 
 [dependencies.ironrdp-core]
-version = "0.3"
+version = "0.3.1"
 
 [dependencies.ironrdp-displaycontrol]
-version = "0.10"
+version = "0.12.0"
 
 [dependencies.ironrdp-dvc]
-version = "0.10"
+version = "0.11.0"
 
 [dependencies.ironrdp-egfx]
-version = "0.5"
+version = "0.6.0"
 
 [dependencies.ironrdp-error]
-version = "0.2"
+version = "0.2.1"
 
 [dependencies.ironrdp-graphics]
-version = "0.11"
+version = "0.12.0"
 
 [dependencies.ironrdp-pdu]
-version = "0.11"
+version = "0.12.0"
 features = ["std"]
 
 [dependencies.ironrdp-rdpei]
-version = "0.3"
+version = "0.4.0"
+
+[dependencies.ironrdp-rdpsec]
+version = "0.1.0"
 
 [dependencies.ironrdp-svc]
-version = "0.10"
+version = "0.11.0"
+features = ["rdpsec"]
 
 [dependencies.qoicoubeh]
 version = "0.5"
@@ -100,8 +109,17 @@ features = ["log"]
 version = "0.1"
 optional = true
 
+[dependencies.zrip]
+version = "0.8"
+features = [
+    "std",
+    "simd",
+]
+optional = true
+default-features = false
+
 [dependencies.zstd-safe]
-version = "7.2"
+version = "7.4"
 features = ["std"]
 optional = true
 

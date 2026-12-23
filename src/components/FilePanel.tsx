@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useImperativeHandle, forwardRef } from "react";
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useImperativeHandle, forwardRef } from "react";
 import { createPortal } from "react-dom";
 import { useTauriEvent } from "../hooks/useTauriEvent";
 import { invoke } from "@tauri-apps/api/core";
@@ -12,6 +12,12 @@ import { useConfirm, useOverwritePrompt, OverwriteChoice } from "../ui/confirm";
 import { IS_ANDROID } from "../util/platform";
 import { visibleName } from "../util/visibleName";
 import { formatSize } from "../util/formatSize";
+import { listWindow } from "../util/listWindow";
+
+/** Rows rendered beyond each edge of the visible ones. */
+const ROW_OVERSCAN = 20;
+/** Path-bar suggestions shown at most. */
+const SUGGESTIONS_SHOWN = 50;
 
 // Batch overwrite state shared across items in a single download/upload run.
 // Once the user picks "Overwrite all" or "Skip all" the kind is sticky and we
@@ -146,6 +152,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   const [recentOpen, setRecentOpen] = useState(false);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
+  // Why the server's listing came only in part (Rust's limits, A-002).
+  const [truncated, setTruncated] = useState<string | null>(null);
+  // Each listing asked gets a number; an answer to an older one is dropped,
+  // so a slow listing never replaces the folder the user has moved on to.
+  const fetchSeqRef = useRef(0);
   // Multi-selection lives as a Set of paths. Single-click replaces, Ctrl/⌘-
   // click toggles a row in/out, Shift-click extends from the last-clicked
   // anchor. lastSelectedPathRef remembers that anchor across renders.
@@ -252,10 +263,18 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   };
 
   const fetch = async (path: string) => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       const result = await provider.list(path);
+      if (seq !== fetchSeqRef.current) return;
+      // Another folder starts at its top; a refresh keeps its place.
+      if (result.currentPath !== currentPathRef.current) {
+        if (dropTargetRef.current) dropTargetRef.current.scrollTop = 0;
+        setScrollView((v) => ({ ...v, top: 0 }));
+      }
       setEntries(result.entries);
+      setTruncated(result.truncated ?? null);
       setCurrentPath(result.currentPath);
       setTempInput(result.currentPath);
       setSelected(new Set());
@@ -263,9 +282,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       onPathChange?.(result.currentPath);
       pushRecent(result.currentPath);
     } catch (err: any) {
-      notify(`List failed: ${err}`, "error");
+      if (seq === fetchSeqRef.current) notify(`List failed: ${err}`, "error");
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
   };
 
@@ -275,9 +294,16 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // the user with an error screen.
   useEffect(() => {
     (async () => {
+      // One number for the whole first load: a listing the user asks for
+      // meanwhile wins, and the fallback, the message and the end of
+      // "Loading…" are then left to it.
+      const seq = ++fetchSeqRef.current;
+      const current = () => seq === fetchSeqRef.current;
       const tryFetch = async (path: string) => {
         const result = await provider.list(path);
+        if (!current()) return;
         setEntries(result.entries);
+        setTruncated(result.truncated ?? null);
         setCurrentPath(result.currentPath);
         setTempInput(result.currentPath);
         setSelected(new Set());
@@ -291,12 +317,14 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           try { await tryFetch(initialPath); return; }
           catch { /* fall through to home */ }
         }
+        if (!current()) return;
         const home = await provider.homePath();
+        if (!current()) return;
         await tryFetch(home);
       } catch (err: any) {
-        notify(`Failed to load: ${err}`, "error");
+        if (current()) notify(`Failed to load: ${err}`, "error");
       } finally {
-        setLoading(false);
+        if (current()) setLoading(false);
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -386,7 +414,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tempInput, inputFocused, currentPath]);
 
-  const suggestions = (() => {
+  const suggestions = useMemo(() => {
     if (!inputFocused) return [];
     const split = splitInputPath(tempInput);
     if (!split) return [];
@@ -395,9 +423,20 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       probe === currentPath      ? entries :
       probe === lookaheadParent  ? lookaheadEntries :
                                    [];
+    // The first matches only: a trailing "/" in a 200,000-entry folder
+    // would otherwise render a button per entry (A-002).
     const leafLower = split.leaf.toLowerCase();
-    return source.filter(e => e.name.toLowerCase().startsWith(leafLower));
-  })();
+    const matches: FileEntry[] = [];
+    for (const e of source) {
+      if (e.name.toLowerCase().startsWith(leafLower)) {
+        matches.push(e);
+        if (matches.length >= SUGGESTIONS_SHOWN) break;
+      }
+    }
+    return matches;
+    // Not at every render (a windowed list renders as it scrolls).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inputFocused, tempInput, currentPath, entries, lookaheadParent, lookaheadEntries]);
 
   const pickSuggestion = (e: FileEntry) => {
     setTempInput(e.path);
@@ -921,12 +960,17 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
 
   // ---- sorting ----------------------------------------------------------------
 
-  const sortedEntries = (() => {
-    const sorted = [...entries].sort((a, b) => {
+  // Sorted once per listing or sort, not at every render (a windowed list
+  // renders as it scrolls) nor at every key typed in the filter, each name
+  // lower-cased once; the filter then runs over the sorted list.
+  const sortedKeyed = useMemo(() => {
+    const keyed = entries.map((e) => ({ e, lower: e.name.toLowerCase() }));
+    keyed.sort((x, y) => {
+      const a = x.e, b = y.e;
       if (a.isDir !== b.isDir) return b.isDir ? 1 : -1;
       let va: any, vb: any;
       switch (sort.column) {
-        case "name": va = a.name.toLowerCase(); vb = b.name.toLowerCase(); break;
+        case "name": va = x.lower; vb = y.lower; break;
         case "size": va = a.isDir ? -1 : a.size; vb = b.isDir ? -1 : b.size; break;
         case "modified": va = a.modified || 0; vb = b.modified || 0; break;
         case "permissions": va = a.permissions || 0; vb = b.permissions || 0; break;
@@ -935,10 +979,77 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       if (va > vb) return sort.asc ? 1 : -1;
       return 0;
     });
+    return keyed;
+  }, [entries, sort]);
+  const sortedEntries = useMemo(() => {
     const needle = nameFilter.trim().toLowerCase();
-    if (!needle) return sorted;
-    return sorted.filter(e => e.name.toLowerCase().includes(needle));
-  })();
+    return (needle ? sortedKeyed.filter((k) => k.lower.includes(needle)) : sortedKeyed).map((k) => k.e);
+  }, [sortedKeyed, nameFilter]);
+
+  // ---- rendering only the rows on screen (A-002) -------------------------------
+  // A folder of 200,000 entries rendered whole took WebKit gigabytes. Only
+  // the visible rows (and a margin) are in the page, between two spacers that
+  // keep the list's full height; rows have a fixed height per layout, read
+  // from a rendered row, and the window follows the scroll container's
+  // scroll and size (a hidden pane measures 0 and renders the first rows).
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const geomRef = useRef({ rowHeight: 0, offset: 0 });
+  const [scrollView, setScrollView] = useState({ top: 0, height: 0 });
+  const rowsWindowFor = (count: number, top: number, height: number) =>
+    listWindow({ count, rowHeight: geomRef.current.rowHeight, offset: geomRef.current.offset, scrollTop: top, viewport: height, overscan: ROW_OVERSCAN });
+  const rowsWindow = rowsWindowFor(sortedEntries.length, scrollView.top, scrollView.height);
+  const shownRef = useRef(rowsWindow);
+  shownRef.current = rowsWindow;
+  const countRef = useRef(0);
+  countRef.current = sortedEntries.length;
+  // Re-renders only when the rows to render change.
+  const syncScroll = (force = false) => {
+    const c = dropTargetRef.current;
+    if (!c) return;
+    const w = rowsWindowFor(countRef.current, c.scrollTop, c.clientHeight);
+    if (force || w.start !== shownRef.current.start || w.end !== shownRef.current.end) {
+      setScrollView({ top: c.scrollTop, height: c.clientHeight });
+    }
+  };
+  const scrollFrameRef = useRef(0);
+  const onListScroll = () => {
+    if (scrollFrameRef.current) return;
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = 0;
+      syncScroll();
+    });
+  };
+  useEffect(() => () => { if (scrollFrameRef.current) cancelAnimationFrame(scrollFrameRef.current); }, []);
+  // Measure a rendered row and where rows start (below the sticky header and
+  // the list's padding); a change re-renders with the right window.
+  useLayoutEffect(() => {
+    const c = dropTargetRef.current, l = listRef.current;
+    if (!c || !l) return;
+    const row = l.querySelector<HTMLElement>("[data-fs-row-path]");
+    const h = row ? row.getBoundingClientRect().height : 0;
+    if (!(h > 0)) return;
+    const offset = l.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop + (parseFloat(getComputedStyle(l).paddingTop) || 0);
+    const g = geomRef.current;
+    if (Math.abs(h - g.rowHeight) > 0.01 || Math.abs(offset - g.offset) > 0.5) {
+      geomRef.current = { rowHeight: h, offset };
+      syncScroll(true);
+      return;
+    }
+    // The list may have changed under a stored position that no longer
+    // matches the element's (a filter cleared, a folder opened): this
+    // re-renders only when the rows to show differ.
+    syncScroll();
+  });
+  // The container's size: the window, the pane shown again (its scrollTop
+  // read from the element, not a stale event), the narrow layout's taller rows.
+  useEffect(() => {
+    const c = dropTargetRef.current;
+    if (!c || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => syncScroll(true));
+    ro.observe(c);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ---- select-all -------------------------------------------------------------
   // Toggles the entire visible (sorted) list. Computed AFTER `sortedEntries`
@@ -1168,7 +1279,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             {inputFocused && suggestions.length > 0 && (
               <div className="absolute top-[28px] left-0 right-0 max-h-[220px] overflow-y-auto z-50 bg-[#0c0c0e]/95 border border-white/10 rounded-lg shadow-2xl p-1 backdrop-blur-md font-mono text-[11px] text-zinc-200 no-scrollbar">
                 {suggestions.map((s, idx) => (
-                  <button key={s.path} onClick={() => pickSuggestion(s)}
+                  <button key={`${idx}\u0000${s.path}`} onClick={() => pickSuggestion(s)}
                     className={`w-full flex items-center justify-between p-1.5 rounded text-left transition-colors ${
                       idx === activeSuggestion ? "bg-indigo-500/30 text-white font-bold" : "hover:bg-white/5 hover:text-white"
                     }`}>
@@ -1406,9 +1517,18 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         </div>
       )}
 
+      {/* A listing the server sent past Rust's limits (A-002): only part of
+          the folder is here. */}
+      {isRemote && truncated && (
+        <div role="status" className="mb-1 px-2.5 py-1.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-200 text-[10.5px]">
+          This folder is listed only in part: {entries.length.toLocaleString("en-US")} entries ({truncated}). To open a folder not shown, type its path above; for a file, use the terminal.
+        </div>
+      )}
+
       {/* List */}
       <div
         ref={dropTargetRef}
+        onScroll={onListScroll}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
@@ -1453,7 +1573,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           )}
         </div>
 
-        <div className="min-w-full p-1 font-mono text-[11px]"
+        <div ref={listRef} className="min-w-full p-1 font-mono text-[11px]"
              onClick={(e) => {
                // Click landed on the bare list background (not on a row, since
                // rows stopPropagation via their own onClick chain implicitly
@@ -1469,11 +1589,14 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
           ) : sortedEntries.length === 0 ? (
             <div className="text-center py-14 text-zinc-500">Empty</div>
           ) : (
-            sortedEntries.map((entry) => {
+            <>
+            {rowsWindow.top > 0 && <div aria-hidden style={{ height: rowsWindow.top }} />}
+            {sortedEntries.slice(rowsWindow.start, rowsWindow.end).map((entry, i) => {
               const isSel = selected.has(entry.path);
               return (
               <div
-                key={entry.path}
+                // Path and place: a server may list one name twice.
+                key={`${rowsWindow.start + i}\u0000${entry.path}`}
                 onMouseDown={(e) => handleRowMouseDown(e, entry)}
                 onContextMenu={(e) => openMenu(e, entry)}
                 onClick={(e) => onRowClick(e, entry, sortedEntries)}
@@ -1493,7 +1616,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                   showPerms
                     ? "grid-cols-[22px_1fr] sm:grid-cols-[22px_minmax(180px,1fr)_65px_115px_85px]"
                     : "grid-cols-[22px_1fr] sm:grid-cols-[22px_minmax(180px,1fr)_75px_125px]"
-                } gap-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center ${
+                } h-[3.64em] sm:h-[2.28em] overflow-hidden gap-1.5 px-2.5 py-1 border-l-2 cursor-pointer transition-colors items-center ${
                   isSel
                     ? "bg-indigo-950/40 border-indigo-400 text-indigo-100 font-bold"
                     : "border-transparent text-zinc-200 hover:bg-white/5 hover:text-white"
@@ -1560,7 +1683,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
                 )}
               </div>
               );
-            })
+            })}
+            {rowsWindow.bottom > 0 && <div aria-hidden style={{ height: rowsWindow.bottom }} />}
+            </>
           )}
         </div>
       </div>

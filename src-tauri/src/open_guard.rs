@@ -11,7 +11,8 @@
 //! OS, [`open_verdict`] refuses the types that run as programs, install
 //! something or point somewhere else (`.exe`, `.desktop`, `.app`, `.lnk`, ...),
 //! and turns scripts the OS would run instead of showing (`.ps1`, `.js` on
-//! Windows) into "open as plain text in the text editor".
+//! Windows) into "open as plain text in the text editor". On Linux and macOS
+//! the Windows file types are refused too (Wine and CrossOver may open them).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -88,11 +89,28 @@ const MACOS_REFUSED: &[&str] = &[
 const MACOS_SCRIPTS: &[&str] = &["py", "pyw"];
 
 /// Desktop entries, AppImages, Java archives, package files, and the Windows
-/// programs Wine registers itself for.
+/// programs Wine registers itself for (every other Windows type is refused on
+/// Linux too: `windows_only`).
 const LINUX_REFUSED: &[&str] = &[
     "desktop", "appimage", "jar", "jnlp", "flatpakref", "flatpakrepo", "flatpak", "snap", "deb",
-    "rpm", "exe", "com", "msi", "msp", "bat", "cmd", "lnk", "scr", "pif",
+    "rpm", "exe", "com", "msi", "msp", "bat", "cmd", "lnk", "scr", "pif", "iso", "img", "vhd",
+    "vhdx", "pyc", "pyo",
 ];
+
+/// Scripts that are ordinary code on Linux and macOS too (PowerShell 7 runs
+/// there): judged there by their execute bit and content like any other file,
+/// not refused as Windows files.
+const CROSS_PLATFORM_SCRIPTS: &[&str] =
+    &["js", "py", "pyw", "pyz", "pyzw", "pl", "rb", "sh", "bash", "tcl", "ps1", "psm1", "psd1", "ps1xml"];
+
+/// A Windows file type, on Linux or macOS: one Windows refuses, or a script
+/// only Windows runs. Wine and CrossOver register some of them (Wine's desktop
+/// entry claims Windows programs, installers, `.lnk`, `.bat` and `.url`; its
+/// own setup `.chm`, `.reg`, `.hlp`, `.msp` and more), and a file meant for
+/// Windows has nothing to gain from being opened by default here (A-015).
+fn windows_only(ext: &str) -> bool {
+    WINDOWS_REFUSED.contains(&ext) || (WINDOWS_SCRIPTS.contains(&ext) && !CROSS_PLATFORM_SCRIPTS.contains(&ext))
+}
 
 /// With an execute bit, these (and names without an extension) are programs:
 /// macOS runs an executable without an extension in Terminal, and Linux file
@@ -129,6 +147,29 @@ pub(crate) fn content_problem(head: &[u8], platform: Platform, executable: bool)
         if head.starts_with(b"MZ") {
             return Some("It is a Windows program, which this system may run (Wine), whatever its name says.");
         }
+        // Windows shortcuts, Internet shortcuts, registry files and help files,
+        // which the desktop also knows by their content and Wine claims (A-015):
+        // the shared MIME database's magic, or looser where `file` may read
+        // them otherwise or the database has no rule (the safe side).
+        if head.starts_with(b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46") {
+            return Some("It is a Windows shortcut, which a Windows program on this system (Wine) may follow, whatever its name says.");
+        }
+        // The database's rule is `BASEURL=` at 11 (`[DEFAULT]` and CRLF); 10
+        // (a plain LF) and any case too, as `file` may read them: the safe side.
+        let at = |from: usize, word: &[u8]| head.get(from..from + word.len()).is_some_and(|b| b.eq_ignore_ascii_case(word));
+        if at(1, b"InternetShortcut") || (at(1, b"DEFAULT") && (at(10, b"BASEURL=") || at(11, b"BASEURL="))) {
+            return Some("It is a Windows Internet shortcut, which a Windows program on this system (Wine) may follow, whatever its name says.");
+        }
+        let utf16_regedit = b"\xff\xfeW\x00i\x00n\x00d\x00o\x00w\x00s\x00 \x00R\x00e\x00g\x00i\x00s\x00t\x00r\x00y\x00 \x00E\x00d\x00i\x00t\x00o\x00r\x00";
+        if head.starts_with(b"REGEDIT") || head.starts_with(b"Windows Registry Editor Version 5.00") || head.starts_with(utf16_regedit) {
+            return Some("It is a Windows registry file, which a Windows program on this system (Wine) may import, whatever its name says.");
+        }
+        // WinHelp (the database's rule, `0x00035f3f` little-endian at 0), whose
+        // pages run their own macros in Wine's winhlp32, and Compiled HTML
+        // Help (`ITSF`, for which the database has no rule yet: the safe side).
+        if head.starts_with(b"\x3f\x5f\x03\x00") || head.starts_with(b"ITSF") {
+            return Some("It is a Windows help file, which a Windows program on this system (Wine) may run, whatever its name says.");
+        }
     }
     if platform != Platform::Windows && executable {
         let program = [
@@ -160,9 +201,15 @@ pub(crate) fn open_verdict(name: &str, platform: Platform, executable: bool) -> 
         Platform::Linux => (LINUX_REFUSED, &[]),
     };
     if let Some(ext) = ext {
+        // A type in both lists (exe, msi, lnk, bat, jar...) gets this one.
         if refused.contains(&ext) {
             return Err(format!(
                 "Solanum does not open programs, installers, shortcuts or disk images, and .{ext} files are one of those on this system."
+            ));
+        }
+        if platform != Platform::Windows && windows_only(ext) {
+            return Err(format!(
+                "Solanum does not open Windows files here: .{ext} is a file type Windows runs, installs, follows or mounts, and a program on this system (Wine, CrossOver, a remote-desktop client) may do the same."
             ));
         }
     }
@@ -735,6 +782,36 @@ mod tests {
         }
     }
 
+    /// A-015: on Linux and macOS every Windows file type is refused (what
+    /// Windows refuses, and the scripts only Windows runs), except the scripts
+    /// that are ordinary code there too; every Windows script is one or the
+    /// other, so one added later cannot slip past.
+    #[test]
+    fn windows_file_types_are_refused_on_linux_and_macos() {
+        for platform in [Platform::Linux, Platform::MacOs] {
+            for ext in WINDOWS_REFUSED.iter().chain(WINDOWS_SCRIPTS).filter(|e| !CROSS_PLATFORM_SCRIPTS.contains(e)) {
+                for name in [format!("x.{ext}"), format!("X.{}", ext.to_uppercase())] {
+                    let err = open_verdict(&name, platform, false).unwrap_err();
+                    assert!(err.contains(ext) && !err.contains("decrypt"), "{platform:?} {name}: {err}");
+                }
+            }
+            for ext in ["url", "vbs", "chm", "iso", "reg", "hta", "lnk", "psc1"] {
+                assert!(open_verdict(&format!("a.{ext}"), platform, false).is_err(), "{platform:?} {ext}");
+            }
+            for name in ["a.js", "a.txt", "a.pdf", "setup.ps1", "mod.psm1", "deploy.sh"] {
+                assert!(open_verdict(name, platform, false).is_ok(), "{platform:?} {name}");
+            }
+        }
+        assert_eq!(open_verdict("tool.py", Platform::Linux, false), Ok(OpenAs::DefaultApp));
+        assert_eq!(open_verdict("tool.py", Platform::MacOs, false), Ok(OpenAs::Text));
+        for ext in WINDOWS_SCRIPTS {
+            assert!(windows_only(ext) != CROSS_PLATFORM_SCRIPTS.contains(ext), "{ext}: neither refused on Linux nor ordinary code there");
+        }
+        for ext in CROSS_PLATFORM_SCRIPTS {
+            assert!(WINDOWS_SCRIPTS.contains(ext), "{ext} is not a Windows script");
+        }
+    }
+
     #[test]
     fn scripts_the_os_would_run_open_as_text() {
         for ext in WINDOWS_SCRIPTS {
@@ -772,6 +849,17 @@ mod tests {
         // Linux: launchers and Windows programs, whatever the name or mode.
         for head in [b"[Desktop Entry]\nExec=sh".as_slice(), b"\xEF\xBB\xBF[Desktop Entry]", b"# Config File\n", b"[KDE Desktop Entry]", b"MZ\x90\x00"] {
             assert!(content_problem(head, Platform::Linux, false).is_some(), "{head:?}");
+        }
+        // A-015: the Windows shortcut and registry magics, as the shared MIME
+        // database reads them, under any name.
+        let lnk = b"\x4c\x00\x00\x00\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46rest";
+        let regedit16: Vec<u8> = b"\xff\xfe".iter().copied().chain("Windows Registry Editor Version 5.00\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for head in [&lnk[..], b"[InternetShortcut]\r\nURL=file:///x", b"XInternetShortcut]", b"[internetshortcut]", b"[DEFAULT]\r\nBASEURL=http://x", b"[DEFAULT]\nBASEURL=http://x", b"REGEDIT4\r\n", b"Windows Registry Editor Version 5.00\r\n", &regedit16[..64], b"?_\x03\x00rest", b"ITSF\x03\x00\x00\x00"] {
+            assert!(content_problem(head, Platform::Linux, false).is_some(), "{head:?}");
+            assert!(content_problem(head, Platform::Windows, false).is_none(), "{head:?}");
+        }
+        for head in [b"[DEFAULT]\nkey=value".as_slice(), b"[DEFAULT]\r\nfoo=1", b"Windows Registry", b"[Internet]", b"REGEDI", b"?_\x03", b"ITS"] {
+            assert!(content_problem(head, Platform::Linux, false).is_none(), "{head:?}");
         }
         assert!(content_problem(b"MZ", Platform::MacOs, false).is_none());
         assert!(content_problem(b"MZ", Platform::Windows, false).is_none());
@@ -834,6 +922,79 @@ mod tests {
         assert_eq!(visible_text("a\u{200B}b\u{200D}c\u{E0041}"), "a\\u200bb\\u200dc\\u{e0041}");
         assert_eq!(visible_text("line\nbreak\0nul\u{7F}"), "line\\u000abreak\\u0000nul\\u007f");
         assert_eq!(visible_text("caf\u{E9} <b>&amp;</b> \u{2764}\u{FE0F}"), "caf\u{E9} <b>&amp;</b> \u{2764}\u{FE0F}");
+    }
+
+    /// A-011: `visible_text` spells out exactly the characters the window's
+    /// `visibleName()` spells out (its `HIDDEN_OR_DIRECTIONAL` class in
+    /// src/util/visibleName.ts), and spells them the same way, over every
+    /// scalar value: the twins name a server's file in a native dialog and in
+    /// the file browser, and must show it alike.
+    #[test]
+    fn visible_text_and_the_windows_visible_name_spell_out_the_same_characters() {
+        let source = include_str!("../../src/util/visibleName.ts");
+        let class = hidden_or_directional(source);
+        assert!(class.len() > 10, "{class:?}");
+        // How visibleName.ts spells a character out, compared with how this
+        // test expects visible_text to: change one, change both.
+        assert!(
+            source.replace('\r', "").contains("return cp > 0xffff ? `\\\\u{${cp.toString(16)}}` : `\\\\u${cp.toString(16).padStart(4, \"0\")}`;"),
+            "src/util/visibleName.ts spells characters out differently now: change open_guard::visible_text and this test with it"
+        );
+        for cp in 0..=u32::from(char::MAX) {
+            let Some(c) = char::from_u32(cp) else { continue };
+            let expected = if class.iter().any(|&(lo, hi)| (lo..=hi).contains(&cp)) {
+                if cp > 0xFFFF { format!("\\u{{{cp:x}}}") } else { format!("\\u{cp:04x}") }
+            } else {
+                c.to_string()
+            };
+            assert_eq!(visible_text(&c.to_string()), expected, "U+{cp:04X}: visibleName.ts and visible_text differ");
+        }
+    }
+
+    /// The ranges of visibleName.ts's `HIDDEN_OR_DIRECTIONAL` character class.
+    /// Only `\uXXXX`, `\u{X}` (1 to 6 hex digits) and ranges of them are
+    /// read; anything else in the class fails, naming where to look.
+    fn hidden_or_directional(source: &str) -> Vec<(u32, u32)> {
+        const WHERE: &str = "src/util/visibleName.ts, const HIDDEN_OR_DIRECTIONAL";
+        let source = source.replace('\r', "");
+        let from = source.find("const HIDDEN_OR_DIRECTIONAL =").unwrap_or_else(|| panic!("{WHERE}: not found"));
+        let rest = &source[from..];
+        let open = rest.find("/[").unwrap_or_else(|| panic!("{WHERE}: no /[ ... ]/gu after it"));
+        let body = &rest[open + 2..];
+        let body = &body[..body.find("]/gu").unwrap_or_else(|| panic!("{WHERE}: no ]/gu closing the class"))];
+        let mut chars = body.chars().peekable();
+        let escape = |chars: &mut std::iter::Peekable<std::str::Chars>| -> u32 {
+            if chars.next() != Some('\\') || chars.next() != Some('u') {
+                panic!("{WHERE}: only \\uXXXX and \\u{{X}} escapes and ranges of them are compared; the class holds something else: {body}");
+            }
+            let digits: String = if chars.peek() == Some(&'{') {
+                chars.next();
+                let d: String = chars.by_ref().take_while(|c| *c != '}').collect();
+                assert!((1..=6).contains(&d.len()), "{WHERE}: \\u{{{d}}}");
+                d
+            } else {
+                chars.by_ref().take(4).collect()
+            };
+            assert!(!digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit()), "{WHERE}: \\u{digits}");
+            let cp = u32::from_str_radix(&digits, 16).unwrap();
+            // Under the `u` flag a surrogate pair is one code point, which a
+            // reading of two lone surrogates would never compare.
+            assert!(!(0xD800..=0xDFFF).contains(&cp), "{WHERE}: \\u{digits} is a surrogate; write the code point as \\u{{...}}");
+            cp
+        };
+        let mut class = Vec::new();
+        while chars.peek().is_some() {
+            let lo = escape(&mut chars);
+            let hi = if chars.peek() == Some(&'-') {
+                chars.next();
+                escape(&mut chars)
+            } else {
+                lo
+            };
+            assert!(lo <= hi, "{WHERE}: a range from U+{lo:04X} down to U+{hi:04X}");
+            class.push((lo, hi));
+        }
+        class
     }
 
     #[test]

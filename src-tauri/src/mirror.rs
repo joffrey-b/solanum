@@ -65,7 +65,7 @@ use crate::atomic_transfer::{self, ReplaceError, ReplaceOptions, Replaced};
 
 /// The SSH connection a mirror works over (any russh client handler: the
 /// app's, or a test's).
-pub type SshHandle<H> = Arc<Mutex<russh::client::Handle<H>>>;
+pub type SshHandle<H> = Arc<crate::ssh_connect::Conn<H>>;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -156,11 +156,39 @@ pub struct DryRunProblem {
     pub reason: String,
 }
 
+/// What the window gets of a dry run: the counts, and the first
+/// `REPORT_ENTRIES` entries and problems (it shows the first 200 and 50).
 #[derive(Debug, Clone, Serialize)]
 pub struct DryRunReport {
     pub entries: Vec<DryRunEntry>,
     pub total_bytes: u64,
     pub problems: Vec<DryRunProblem>,
+    /// All the transfers planned, of which `entries` is the start.
+    pub entry_count: u64,
+    /// Of them, the downloads that would replace a local file.
+    pub download_modified: u64,
+    /// All the paths that could not be checked, of which `problems` is the start.
+    pub problem_count: u64,
+}
+
+/// Entries and problems a dry-run report carries at most (MirrorsPanel shows
+/// the first 200 entries and 50 problems).
+const REPORT_ENTRIES: usize = 200;
+/// Problems a scan keeps (each is a log line at the first sync); the rest are
+/// counted.
+const MAX_PROBLEMS: usize = 1_000;
+
+impl DryRunReport {
+    fn of(scan: Scan) -> Self {
+        let entry_count = scan.entries.len() as u64;
+        let download_modified = scan.entries.iter().filter(|e| e.action == "download-modified").count() as u64;
+        let problem_count = (scan.problems.len() as u64).saturating_add(scan.more_problems);
+        let mut entries = scan.entries;
+        entries.truncate(REPORT_ENTRIES);
+        let mut problems = scan.problems;
+        problems.truncate(REPORT_ENTRIES);
+        DryRunReport { entries, total_bytes: scan.total, problems, entry_count, download_modified, problem_count }
+    }
 }
 
 /// What a scan of both trees finds: the transfers to make, the local paths
@@ -173,11 +201,33 @@ struct Scan {
     seen: HashSet<String>,
     scanned: u32,
     problems: Vec<DryRunProblem>,
+    /// Problems past MAX_PROBLEMS: counted, not kept.
+    more_problems: u64,
+    /// What the server walk may list in all (A-002).
+    budget: crate::sftp_list::WalkBudget,
 }
 
 impl Scan {
+    /// A path left alone, and why. Both are kept short: the server picks
+    /// names and its error texts (up to 256 KiB each), and every problem goes
+    /// to the window (A-002).
     fn problem(&mut self, path: &str, reason: impl std::fmt::Display) {
-        self.problems.push(DryRunProblem { path: path.to_string(), reason: reason.to_string() });
+        use crate::sftp_list::{short, MAX_PROBLEM_CHARS};
+        if self.problems.len() < MAX_PROBLEMS {
+            self.problems.push(DryRunProblem { path: short(path, MAX_PROBLEM_CHARS), reason: short(&reason.to_string(), MAX_PROBLEM_CHARS) });
+        } else {
+            self.more_problems = self.more_problems.saturating_add(1);
+        }
+    }
+
+    /// The first sync's log of what it left alone: each kept problem, then a
+    /// line for the rest; and how many in all.
+    fn left_alone(problems: &[DryRunProblem], more: u64) -> (Vec<(Option<String>, String)>, u64) {
+        let mut lines: Vec<(Option<String>, String)> = problems.iter().map(|p| (Some(p.path.clone()), p.reason.clone())).collect();
+        if more > 0 {
+            lines.push((None, format!("and {more} more paths that could not be checked")));
+        }
+        (lines, (problems.len() as u64).saturating_add(more))
     }
 
     fn add(&mut self, path: String, size: u64, action: &str) {
@@ -210,7 +260,7 @@ async fn scan_trees(sftp: &SftpSession, local_root: &Path, spec: &MirrorSpec) ->
     }
     let mut scan = Scan::default();
     walk_local(local_root, local_root, &spec.remote, &spec.excludes, sftp, &spec.conflict_resolution, &mut scan).await?;
-    walk_remote(sftp, &spec.remote, &spec.remote, &spec.excludes, &mut scan).await?;
+    walk_remote(sftp, &spec.remote, &spec.remote, &spec.excludes, &mut scan, 0).await?;
     Ok(scan)
 }
 
@@ -408,6 +458,10 @@ fn emit_log(
     path: Option<String>,
     message: Option<String>,
 ) {
+    // A server picks names and error texts: each log line keeps them short.
+    use crate::sftp_list::{short, MAX_PROBLEM_CHARS};
+    let path = path.map(|p| short(&p, MAX_PROBLEM_CHARS));
+    let message = message.map(|m| short(&m, MAX_PROBLEM_CHARS));
     let entry = MirrorLogEntry { mirror_id, ts_ms: now_ms(), level, event, path, message };
     (events.log)(session_id, &entry);
 }
@@ -437,7 +491,7 @@ async fn open_sftp<H: russh::client::Handler>(handle: &SshHandle<H>) -> Result<S
         .map_err(|e| format!("open session: {}", e))?;
     channel.request_subsystem(true, "sftp").await
         .map_err(|e| format!("request sftp subsystem: {}", e))?;
-    SftpSession::new(channel.into_stream()).await
+    crate::new_sftp_session(channel.into_stream()).await
         .map_err(|e| format!("sftp init: {}", e))
 }
 
@@ -789,14 +843,22 @@ async fn local_sha256(path: &Path) -> Result<[u8; 32], String> {
     Ok(hasher.finalize().into())
 }
 
-async fn sftp_sha256(sftp: &SftpSession, remote: &str) -> Result<[u8; 32], String> {
+/// The server file's SHA-256, read no further than its listed `size`: a
+/// server that keeps sending would keep the scan hashing (A-002), so more
+/// than listed is an error (that path is then left alone).
+async fn sftp_sha256(sftp: &SftpSession, remote: &str, size: u64) -> Result<[u8; 32], String> {
     let mut h = sftp.open(remote).await
         .map_err(|e| format!("sftp open {}: {}", remote, e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
+    let mut read: u64 = 0;
     loop {
         let n = h.read(&mut buf).await.map_err(|e| format!("sftp read: {}", e))?;
         if n == 0 { break; }
+        read = read.saturating_add(n as u64);
+        if read > size {
+            return Err(format!("{} is longer than the {} bytes the server listed", remote, size));
+        }
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize().into())
@@ -829,7 +891,7 @@ async fn compare_files(
     // sides and trust the digests. If they actually match, the difference
     // was clock drift / a metadata-only touch and there's nothing to move.
     let lh = local_sha256(local).await?;
-    let rh = sftp_sha256(sftp, remote).await?;
+    let rh = sftp_sha256(sftp, remote, remote_size).await?;
     if lh == rh {
         return Ok(CompareResult::Identical);
     }
@@ -849,7 +911,7 @@ pub async fn dry_run<H: russh::client::Handler>(
     let local_root = working_root(&spec.local);
     let sftp = open_sftp(&handle).await?;
     let scan = scan_trees(&sftp, &local_root, &spec).await?;
-    Ok(DryRunReport { entries: scan.entries, total_bytes: scan.total, problems: scan.problems })
+    Ok(DryRunReport::of(scan))
 }
 
 /// Recursive walk over the LOCAL tree. For each file we ask compare_files
@@ -968,20 +1030,33 @@ async fn walk_remote(
     remote_dir: &str,
     excludes: &[String],
     scan: &mut Scan,
+    depth: usize,
 ) -> Result<(), String> {
+    use crate::sftp_list::{self, ListError};
     let trimmed_root = remote_root.trim_end_matches('/').to_string();
     let prefix = format!("{}/", trimmed_root);
-    let read = match sftp.read_dir(remote_dir).await {
-        Ok(r) => r,
-        Err(e) if remote_dir == remote_root && atomic_transfer::is_not_found(&e) => return Ok(()),
+    let rel_dir = remote_dir.strip_prefix(&prefix).unwrap_or("").to_string();
+    // The whole walk shares one budget and a depth (A-002): past them it
+    // stops with an error, and the mirror does not start.
+    if depth > sftp_list::MAX_WALK_DEPTH {
+        return Err(sftp_list::walk_too_large(remote_root));
+    }
+    let listing = match sftp_list::list_dir(sftp, remote_dir, Some(&mut scan.budget)).await {
+        Ok(listing) => listing,
+        Err(ListError::Sftp(e)) if remote_dir == remote_root && atomic_transfer::is_not_found(&e) => return Ok(()),
+        Err(ListError::WalkTooLarge) => return Err(sftp_list::walk_too_large(remote_root)),
         Err(e) => {
-            let rel = remote_dir.strip_prefix(&prefix).unwrap_or("");
-            scan.problem(rel, format!("could not list the server folder: {e}"));
+            scan.problem(&rel_dir, format!("could not list the server folder: {}", e.describe(remote_dir)));
             return Ok(());
         }
     };
-    let items: Vec<_> = read.collect();
-    for entry in items {
+    // Listed only in part: that folder is left alone, as any folder it could
+    // not list.
+    if let Some(cut) = listing.cut {
+        scan.problem(&rel_dir, format!("the server folder was listed only in part: {}", cut.describe()));
+        return Ok(());
+    }
+    for entry in listing.entries {
         let name = entry.file_name();
         let remote_path = format!("{}/{}", remote_dir.trim_end_matches('/'), name);
         let rel = remote_path.strip_prefix(&prefix)
@@ -1000,7 +1075,7 @@ async fn walk_remote(
         if is_excluded(&rel, excludes) { continue; }
 
         if entry.file_type().is_dir() {
-            Box::pin(walk_remote(sftp, remote_root, &remote_path, excludes, scan)).await?;
+            Box::pin(walk_remote(sftp, remote_root, &remote_path, excludes, scan, depth + 1)).await?;
             continue;
         }
         scan.scanned = scan.scanned.saturating_add(1);
@@ -1204,9 +1279,10 @@ async fn run_mirror<H: russh::client::Handler>(
              Some(spec.local.clone()), None);
     // The scan only reads, so dropping it at a stop leaves nothing behind.
     let Some(scan) = unless_stopped(scan_trees(&sftp, &local_root, &spec), &stop).await else { return Ok(()) };
-    let Scan { entries: work, total, scanned, problems, .. } = scan?;
-    for p in &problems {
-        emit_log(&app, &session_id, &mirror_id, "warn", "scan-skip", Some(p.path.clone()), Some(p.reason.clone()));
+    let Scan { entries: work, total, scanned, problems, more_problems, .. } = scan?;
+    let (skipped, left_alone) = Scan::left_alone(&problems, more_problems);
+    for (path, reason) in skipped {
+        emit_log(&app, &session_id, &mirror_id, "warn", "scan-skip", path, Some(reason));
     }
     {
         let mut s = status.lock().await;
@@ -1217,7 +1293,7 @@ async fn run_mirror<H: russh::client::Handler>(
     emit_update(&app, &status.lock().await.clone()).await;
     emit_log(&app, &session_id, &mirror_id, "info", "scan-done", None,
              Some(format!("scanned {} files, {} to transfer ({} bytes), {} left alone",
-                          scanned, work.len(), total, problems.len())));
+                          scanned, work.len(), total, left_alone)));
 
     // --- Transfer phase: parallel pool of N workers sharing one SFTP channel.
     // Big speedup on high-latency links because while one transfer is waiting
@@ -1358,17 +1434,29 @@ async fn run_mirror<H: russh::client::Handler>(
     }
 
     // --- Watcher phase ---
-    set_state(&app, &status, "watching", None).await;
-
     // notify-debouncer-mini uses std::sync::mpsc. Bridge into a tokio
     // channel so the async loop can `select!` cleanly with stop_rx.
     let (raw_tx, raw_rx) = std::sync::mpsc::channel();
     let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<Vec<PathBuf>>(256);
-    let mut debouncer = new_debouncer(Duration::from_millis(500), raw_tx)
-        .map_err(|e| format!("debouncer init: {}", e))?;
-    debouncer.watcher()
-        .watch(&local_root, RecursiveMode::Recursive)
-        .map_err(|e| format!("watch {:?}: {}", local_root, e))?;
+    // Arming walks the whole tree and returns once every folder is watched
+    // (notify's inotify backend): on a blocking thread, not an async worker.
+    let root = local_root.clone();
+    let debouncer = tokio::task::spawn_blocking(move || {
+        let mut debouncer = new_debouncer(Duration::from_millis(500), raw_tx).map_err(|e| format!("debouncer init: {}", e))?;
+        debouncer.watcher().watch(&root, RecursiveMode::Recursive).map_err(|e| format!("watch {:?}: {}", root, e))?;
+        Ok::<_, String>(debouncer)
+    })
+    .await
+    .map_err(|e| format!("watch {:?}: {}", local_root, e))??;
+    // A Stop or a lock came while it armed: end without saying watching (the
+    // stop is reported once, by whoever ends the worker).
+    if stopping(&stop) {
+        return Ok(());
+    }
+    // Only now: a change made after the window says "watching" must be seen
+    // (reported before the watch was armed, a deletion made at once was lost
+    // on a loaded machine: A-010's mirror test).
+    set_state(&app, &status, "watching", None).await;
     // Forward loop runs on the blocking pool; std::mpsc::recv blocks. Keep
     // the JoinHandle so we can await it on the way out — without this the
     // task was abandoned, racing with the next mirror's spawn_blocking and
@@ -1795,8 +1883,8 @@ async fn upload_folder_contents(ctx: &Ctx<'_>, change: &LocalChange, own_events:
         ctx.log("warn", "scan-fail", Some(change.rel.clone()), Some(e));
         return;
     }
-    for problem in scan.problems {
-        ctx.log("warn", "skipped", Some(problem.path), Some(problem.reason));
+    for (path, reason) in Scan::left_alone(&scan.problems, scan.more_problems).0 {
+        ctx.log("warn", "skipped", path, Some(reason));
     }
     for entry in scan.entries {
         if !entry.action.starts_with("upload") {
@@ -1951,6 +2039,95 @@ async fn apply_change(ctx: &Ctx<'_>, change: &LocalChange, stamp: u128, own_even
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    /// A-002: a server folder listed only in part is a problem of the scan
+    /// and left alone (no download planned from it); a tree without end
+    /// stops the scan at its depth; past MAX_PROBLEMS problems are counted.
+    #[tokio::test]
+    async fn the_server_walk_leaves_a_cut_folder_alone_and_stops_at_its_depth() {
+        use crate::sftp_list::test_sftp::*;
+        // One name at a time, without end: cut at the round limit.
+        let (stream, _) = serve(&[], |r| match r.kind {
+            OPENDIR => Some(handle(r.id, "d")),
+            READDIR => Some(names(r.id, &[("f", false)])),
+            _ => Some(status(r.id, 0)),
+        });
+        let sftp = crate::new_sftp_session(stream).await.expect("init");
+        let mut scan = Scan::default();
+        walk_remote(&sftp, "/srv/m", "/srv/m", &[], &mut scan, 0).await.expect("a problem, not an error");
+        assert!(scan.entries.is_empty(), "nothing planned from a cut folder");
+        assert_eq!(scan.problems.len(), 1);
+        assert!(scan.problems[0].reason.contains("listed only in part"), "{:?}", scan.problems[0]);
+
+        // Folders inside folders without end: the scan stops with an error.
+        let mut listed = std::collections::HashSet::new();
+        let mut opened = 0u32;
+        let (stream, _) = serve(&[], move |r| match r.kind {
+            OPENDIR => {
+                opened += 1;
+                Some(handle(r.id, &format!("h{opened}")))
+            }
+            READDIR if listed.insert(r.first_string()) => Some(names(r.id, &[("sub", true)])),
+            READDIR => Some(status(r.id, 1)),
+            _ => Some(status(r.id, 0)),
+        });
+        let sftp = crate::new_sftp_session(stream).await.expect("init");
+        let mut scan = Scan::default();
+        let err = walk_remote(&sftp, "/srv/m", "/srv/m", &[], &mut scan, 0).await.unwrap_err();
+        assert!(err.contains("levels deep"), "{err}");
+
+        // Problems past the cap are counted, and the report says how many.
+        let mut scan = Scan::default();
+        for i in 0..MAX_PROBLEMS + 7 {
+            scan.problem(&format!("p{i}"), "bad name");
+        }
+        let (lines, all) = Scan::left_alone(&scan.problems, scan.more_problems);
+        assert_eq!(all, (MAX_PROBLEMS + 7) as u64, "the first sync's count");
+        assert_eq!(lines.len(), MAX_PROBLEMS + 1);
+        assert_eq!(lines.last().unwrap(), &(None, "and 7 more paths that could not be checked".to_string()));
+        let report = DryRunReport::of(scan);
+        assert_eq!(report.problems.len(), MAX_PROBLEMS.min(REPORT_ENTRIES));
+        assert_eq!(report.problem_count, (MAX_PROBLEMS + 7) as u64);
+
+        // A server's long name and error text are kept short.
+        let mut scan = Scan::default();
+        scan.problem(&"n".repeat(300_000), "\u{1}".repeat(300_000));
+        assert!(scan.problems[0].path.chars().count() <= crate::sftp_list::MAX_PROBLEM_CHARS + 1);
+        assert!(scan.problems[0].reason.chars().count() <= crate::sftp_list::MAX_PROBLEM_CHARS + 1);
+    }
+
+    /// A-002: the hash compare reads a server file no further than its
+    /// listed size: a server that keeps sending is an error (the path is then
+    /// left alone), not a scan hashing without end.
+    #[tokio::test]
+    async fn the_hash_compare_stops_at_the_listed_size() {
+        use crate::sftp_list::test_sftp::*;
+        let chunk = vec![b'x'; 32 * 1024];
+        let (stream, _) = serve(&[], move |r| match r.kind {
+            OPEN => Some(handle(r.id, "f")),
+            5 => Some(packet(103, r.id, &string(&chunk))), // READ: DATA without end
+            _ => Some(status(r.id, 0)),
+        });
+        let sftp = crate::new_sftp_session(stream).await.expect("init");
+        let started = std::time::Instant::now();
+        let hashed = tokio::time::timeout(Duration::from_secs(20), sftp_sha256(&sftp, "/f", 10)).await.expect("it stops");
+        assert!(hashed.unwrap_err().contains("longer than the 10 bytes"));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// The dry-run report carries the counts and only the start of the list.
+    #[test]
+    fn a_dry_run_report_carries_counts_and_the_first_entries() {
+        let mut scan = Scan::default();
+        for i in 0..REPORT_ENTRIES + 10 {
+            scan.add(format!("f{i}"), 1, if i % 2 == 0 { "download-modified" } else { "upload-new" });
+        }
+        let report = DryRunReport::of(scan);
+        assert_eq!(report.entries.len(), REPORT_ENTRIES);
+        assert_eq!(report.entry_count, (REPORT_ENTRIES + 10) as u64);
+        assert_eq!(report.download_modified, ((REPORT_ENTRIES + 10) / 2) as u64);
+        assert_eq!(report.total_bytes, (REPORT_ENTRIES + 10) as u64);
+    }
 
     fn quiet() -> MirrorEvents {
         MirrorEvents::quiet()

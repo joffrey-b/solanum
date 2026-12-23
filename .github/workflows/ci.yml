@@ -57,6 +57,10 @@ jobs:
           toolchain: stable
       - run: npm ci
       - run: npm run check:licenses
+      # Needs the crates check:licenses just downloaded, which the frontend job lacks (A-005).
+      - run: node --test tests/scripts/rust-version.test.mjs
+        env:
+          REQUIRE_CARGO_METADATA: "1"
 
   rust:
     name: Rust clippy and tests (${{ matrix.os }})

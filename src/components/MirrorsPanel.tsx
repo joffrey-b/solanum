@@ -57,11 +57,17 @@ interface MirrorLogEntry {
 }
 
 interface DryRunReport {
+  // The first transfers planned (Rust sends at most 200: A-002); how many
+  // there are in all, and how many downloads would replace a local file.
   entries: { path: string; size: number; action: string }[];
+  entry_count: number;
+  download_modified: number;
   total_bytes: number;
   // Paths the scan could not check (a stat or listing failed for another
-  // reason than "no such file"): left alone on both sides.
+  // reason than "no such file"): left alone on both sides. The first ones,
+  // and how many in all.
   problems: { path: string; reason: string }[];
+  problem_count: number;
 }
 
 interface MirrorsPanelProps {
@@ -452,9 +458,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
         // existing work; "download-modified" overwrites a local file whose
         // content the user might be in the middle of editing. We use this
         // count to decide whether to escalate the warning copy.
-        const downloadModified = pending.report.entries.filter(
-          e => e.action === "download-modified"
-        ).length;
+        const downloadModified = pending.report.download_modified;
         const conflictMode = pending.spec.conflict_resolution || "local";
         return (
         <div className="shrink-0 p-3 border-b border-white/5 bg-[#0f0f12] space-y-2">
@@ -475,7 +479,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
               transfer. The user explicitly opted for a warning-only approach
               over re-engineering the reconciliation flow, so this is the
               single point of consent for the data-loss window. */}
-          {pending.report.entries.length > 0 && (
+          {pending.report.entry_count > 0 && (
             <div className={`flex items-start gap-2 text-[10.5px] px-2.5 py-1.5 rounded border ${
               downloadModified > 0
                 ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
@@ -498,12 +502,12 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
             </div>
           )}
 
-          {pending.report.problems.length > 0 && (
+          {pending.report.problem_count > 0 && (
             <div className="text-[10.5px] px-2.5 py-1.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-200 space-y-1">
               <div className="flex items-start gap-2">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0" />
                 <span>
-                  {pending.report.problems.length} path{pending.report.problems.length === 1 ? "" : "s"} could not be checked and {pending.report.problems.length === 1 ? "is" : "are"} left alone on both sides:
+                  {pending.report.problem_count} path{pending.report.problem_count === 1 ? "" : "s"} could not be checked and {pending.report.problem_count === 1 ? "is" : "are"} left alone on both sides:
                 </span>
               </div>
               <div className="max-h-24 overflow-auto custom-scrollbar font-mono pl-5">
@@ -512,15 +516,15 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
                     {visibleName(p.path || "(the mirrored folder)")} <span className="text-amber-200/60">· {visibleName(p.reason)}</span>
                   </div>
                 ))}
-                {pending.report.problems.length > 50 && (
-                  <div className="italic text-amber-200/60">… {pending.report.problems.length - 50} more</div>
+                {pending.report.problem_count > 50 && (
+                  <div className="italic text-amber-200/60">… {pending.report.problem_count - 50} more</div>
                 )}
               </div>
             </div>
           )}
 
           <div className="text-[11px] text-zinc-300 bg-black/40 border border-white/5 rounded p-2 max-h-40 overflow-auto custom-scrollbar font-mono">
-            {pending.report.entries.length === 0 ? (
+            {pending.report.entry_count === 0 ? (
               <div className="text-zinc-500 italic">Already in sync — nothing to move in either direction.</div>
             ) : (
               pending.report.entries.slice(0, 200).map((e, i) => {
@@ -539,13 +543,13 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
                 );
               })
             )}
-            {pending.report.entries.length > 200 && (
-              <div className="text-zinc-500 text-[10px] italic mt-1">… {pending.report.entries.length - 200} more</div>
+            {pending.report.entry_count > 200 && (
+              <div className="text-zinc-500 text-[10px] italic mt-1">… {pending.report.entry_count - 200} more</div>
             )}
           </div>
           <div className="flex items-center justify-between text-[11px]">
             <span className="text-zinc-400">
-              {pending.report.entries.length} files · {fmtBytes(pending.report.total_bytes)}
+              {pending.report.entry_count} files · {fmtBytes(pending.report.total_bytes)}
             </span>
             <div className="flex gap-2">
               <button

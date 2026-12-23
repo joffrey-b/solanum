@@ -2,10 +2,10 @@ name: Dependency audit
 
 # Looks for published security advisories in the Rust and npm dependencies, weekly, whenever a lockfile
 # changes, and on demand. It fails on a new vulnerability, or a crate newly found unsound or yanked
-# (unmaintained ones are listed only), so it shows as a failed run. Named here, each with its reason in
-# SECURITY.md: RUSTSEC-2023-0071 (rsa, no fixed release), RUSTSEC-2024-0429 (glib 0.18, fixed only in
-# releases the GTK 3 stack does not use) and RUSTSEC-2026-0574 to -0582 (heapless 0.7, fixed only in 0.9;
-# pinned by IronRDP's smartcard crate, which keeps only bytes in its Vec; Solanum uses no smartcard).
+# (unmaintained ones are listed only), so it shows as a failed run. The Rust side is `npm run audit:cargo`
+# (scripts/audit-cargo.mjs, as GitLab's scheduled audit): it audits a copy of the lockfile where the
+# vendored crates (src-tauri/vendor) get their crates.io source back, since cargo-audit skips a package
+# without one, and names the advisories that do not fail it, each with its reason in SECURITY.md.
 on:
   schedule:
     - cron: "0 6 * * 1"
@@ -13,6 +13,9 @@ on:
     branches: [main]
     paths:
       - src-tauri/Cargo.lock
+      - src-tauri/vendor/**
+      - scripts/vendored-lockfile.mjs
+      - scripts/audit-cargo.mjs
       - package-lock.json
   workflow_dispatch:
 
@@ -38,4 +41,4 @@ jobs:
       - name: cargo audit
         run: |
           cargo install cargo-audit --locked
-          cargo audit --file src-tauri/Cargo.lock --deny unsound --deny yanked --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0574 --ignore RUSTSEC-2026-0575 --ignore RUSTSEC-2026-0576 --ignore RUSTSEC-2026-0577 --ignore RUSTSEC-2026-0578 --ignore RUSTSEC-2026-0579 --ignore RUSTSEC-2026-0580 --ignore RUSTSEC-2026-0581 --ignore RUSTSEC-2026-0582
+          npm run -s audit:cargo

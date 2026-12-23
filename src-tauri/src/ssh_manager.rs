@@ -208,7 +208,7 @@ pub struct SshState {
     /// never overlap in time (host-key check runs during the handshake,
     /// keyboard-interactive runs during auth) but carry different value types.
     pub kbi_txs: KbiTxs,
-    pub connections: Arc<Mutex<HashMap<String, Arc<Mutex<client::Handle<ClientHandler>>>>>>,
+    pub connections: Arc<Mutex<HashMap<String, Arc<crate::ssh_connect::Conn<ClientHandler>>>>>,
     /// ProxyJump bastion handles, keyed by the TARGET session_id. Each target
     /// session that routes through a jump host stows the jump's live `Handle`
     /// here purely to keep it (and thus the direct-tcpip channel carrying the
@@ -271,6 +271,10 @@ pub struct SshState {
     /// The open profile's RDP sessions (`rdp.rs`): stopped by their tab and
     /// all together by the profile teardown.
     pub(crate) rdp_sessions: Arc<crate::rdp::RdpSessions>,
+    /// Held for the whole of `teardown_profile`, so teardowns run one at a
+    /// time and the epoch stays odd while one runs (A-012): two at once took
+    /// it odd, then even, while both still ran.
+    pub(crate) teardown_turn: Mutex<()>,
 }
 
 /// The profile epoch seen when some work for the open profile started. Work
@@ -321,6 +325,7 @@ impl SshState {
             channel_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             profile_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rdp_sessions: Arc::new(crate::rdp::RdpSessions::new()),
+            teardown_turn: Mutex::new(()),
         }
     }
 
@@ -564,10 +569,21 @@ pub struct ClientHandler {
     pub(crate) channel_gate: Arc<crate::ssh_connect::ChannelGate>,
     /// How the connection ended, for the health watcher.
     pub(crate) ended_because: Arc<std::sync::Mutex<Option<crate::ssh_connect::ConnectionEnd>>>,
+    /// The channels the server opened unasked on this connection (A-001).
+    pub(crate) unrequested: crate::ssh_connect::UnrequestedChannels,
+    /// `Some` on a session's connection, which takes remote tunnels' channels:
+    /// they are counted against the transport's writes (A-018). `None` on a
+    /// jump hop, which asks for no remote forward and refuses them (A-001).
+    pub(crate) remote_forwards: Option<crate::ssh_connect::StalledForwards>,
 }
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
+
+    // Every channel Solanum never asks for is refused and counted (A-001); a
+    // remote tunnel's `forwarded-tcpip` is checked per port below, and counted
+    // against what the transport wrote (A-018).
+    crate::ssh_connect::refuse_unrequested_channels!(except forwarded_tcpip);
 
     async fn check_server_key(&mut self, offered: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let log = |msg: &str, ty: &str| {
@@ -724,6 +740,35 @@ impl client::Handler for ClientHandler {
         }
     }
 
+    /// A re-key's host key: russh's own rule (the same key, by its data),
+    /// through `rekey_key_verdict`, never a question mid-session. A change
+    /// ends the connection (`ConnectionEnd::HostKeyChangedAtRekey`, no
+    /// reconnect by itself) and says so in the session's activity, naming
+    /// the server (a jump hop's handler logs to its target's session) and,
+    /// for a session's dedicated `::sftp` or `::fwd` connection, which one:
+    /// the window listens on the session's own id.
+    async fn check_server_key_rekey(&mut self, server_key: client::RekeyServerKey<'_>) -> Result<bool, Self::Error> {
+        let same = crate::ssh_connect::rekey_key_verdict(server_key.presented, server_key.previous);
+        if !same {
+            let (log_id, which) = if let Some(base) = self.session_id.strip_suffix("::sftp") {
+                (base, " (the session's file connection)")
+            } else if let Some(base) = self.session_id.strip_suffix("::fwd") {
+                (base, " (the session's forwarding connection)")
+            } else {
+                (self.session_id.as_str(), "")
+            };
+            let _ = self.app.emit(&format!("session-log-{log_id}"), serde_json::json!({
+                "msg": format!(
+                    "{}:{}{which} presented a different host key during a key re-exchange. Solanum ended the connection. Check the server's key before reconnecting.",
+                    self.server_host, self.server_port
+                ),
+                "type": "error",
+                "activity": true
+            }));
+        }
+        Ok(same)
+    }
+
     /// Says so when the key exchange settled on a legacy algorithm (possible
     /// only for a server whose legacy setting is on, F-076). Since russh 0.65
     /// this runs after every key exchange, re-keys included (one an hour), so
@@ -773,6 +818,11 @@ impl client::Handler for ClientHandler {
         reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        let Some(stalled) = &mut self.remote_forwards else {
+            drop(reply);
+            return self.unrequested.refuse();
+        };
+        stalled.note()?;
         let originator = (originator_address, originator_port);
         crate::tunnel::accept_forwarded_channel(&self.forwarded_targets, connected_port, originator, channel, reply).await;
         Ok(())

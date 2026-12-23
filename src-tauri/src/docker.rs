@@ -275,7 +275,7 @@ async fn run_capture(
 
 /// `run_capture` on a given connection.
 pub(crate) async fn run_capture_on<H: russh::client::Handler>(
-    handle: &TokioMutex<russh::client::Handle<H>>,
+    handle: &crate::ssh_connect::Conn<H>,
     gate: &crate::ssh_connect::ChannelGate,
     cmd: &str,
     timeout_secs: u64,
@@ -803,7 +803,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex as StdMutex;
 
-    type Handle = Arc<TokioMutex<russh::client::Handle<TestClient>>>;
+    type Handle = Arc<crate::ssh_connect::Conn<TestClient>>;
 
     fn recorder() -> (LogSink, Arc<StdMutex<String>>, Arc<AtomicBool>) {
         let text = Arc::new(StdMutex::new(String::new()));
