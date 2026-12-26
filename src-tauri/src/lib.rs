@@ -13262,7 +13262,8 @@ mod tests {
     #[test]
     fn ui_commands_permission_grants_exactly_the_registered_commands() {
         const NOT_CALLED_YET: &[&str] = &[];
-        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        // `test`: without a second Info.plist in the binary, which does not build on a Mac.
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!(test = true);
         let acl = ctx.runtime_authority_mut();
         let local = tauri::ipc::Origin::Local;
         let remote = tauri::ipc::Origin::Remote { url: "https://example.com/".parse().unwrap() };
