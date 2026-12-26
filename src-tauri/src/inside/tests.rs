@@ -599,8 +599,11 @@ fn a_folder_one_may_not_list_still_takes_files() {
     };
     may_list(false);
     let folder = reach(&dir.join("in")).unwrap();
-    // An administrator's account may list it all the same.
-    assert_eq!(folder.names().and_then(|names| names.collect::<io::Result<Vec<_>>>()).is_err(), std::fs::read_dir(dir.join("in")).is_err());
+    // Windows refuses it to every account. Only an open "for backup" passes over that, which a
+    // plain listing is (GitHub's CI runs with that right switched on) and this one is not. On
+    // Unix root may list it.
+    let listed = folder.names().and_then(|names| names.collect::<io::Result<Vec<_>>>()).is_ok();
+    assert_eq!(listed, cfg!(unix) && std::fs::read_dir(dir.join("in")).is_ok());
     let mut part = folder.create_part(named("part"), 0o600).unwrap();
     part.write_all(b"mine").unwrap();
     folder.place(part, named("part"), named("f"), false).unwrap();

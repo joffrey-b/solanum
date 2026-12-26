@@ -437,7 +437,10 @@ jobs:
       - name: Test how files are written (macOS)
         if: startsWith(matrix.os_name, 'macos')
         working-directory: src-tauri
-        run: cargo test --locked --lib --target "$RUST_TARGET" -- inside:: atomic_transfer:: local_path:: transfers:: rdp_files::
+        # One test holds 300 folders open; macOS lets a process have 256 files.
+        run: |
+          ulimit -Sn 4096
+          cargo test --locked --lib --target "$RUST_TARGET" -- inside:: atomic_transfer:: local_path:: transfers:: rdp_files::
 
   # Android: separate job because the setup (JDK 17 + Android SDK/NDK +
   # Android Rust targets) is wholly different from the desktop matrix.
