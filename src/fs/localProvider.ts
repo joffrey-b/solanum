@@ -13,6 +13,15 @@ type RawLocalEntry = {
   modified?: number;
 };
 
+/** Where a local path the user typed, picked or dropped really is, links
+ * followed, and whether a folder is there. The commands that act on a path go
+ * through no link, so a path that comes from anywhere but a listing goes through
+ * this first. `name` is what it was called there, which the item keeps. */
+export async function resolveLocal(path: string): Promise<{ path: string; isDir: boolean; name: string }> {
+  const { path: real, is_dir, name } = await invoke<{ path: string; is_dir: boolean; name: string }>("local_resolve", { path });
+  return { path: real, isDir: is_dir, name };
+}
+
 const isWindowsLike = (p: string) => /^[a-zA-Z]:[\\/]/.test(p) || p.includes("\\");
 
 export function createLocalProvider(): LocalFileProvider {
@@ -59,16 +68,16 @@ export function createLocalProvider(): LocalFileProvider {
     },
 
     async list(path: string): Promise<ListResult> {
-      const raw = await invoke<RawLocalEntry[]>("local_list_dir", { path });
-      const entries: FileEntry[] = raw.map((r) => ({
+      const raw = await invoke<{ path: string; entries: RawLocalEntry[] }>("local_list_dir", { path });
+      const entries: FileEntry[] = raw.entries.map((r) => ({
         name: r.name,
         path: r.path,
         isDir: r.is_dir,
         size: r.size,
         modified: r.modified,
       }));
-      if (entries.length > 0) inferSep(entries[0].path);
-      return { currentPath: path, entries };
+      inferSep(raw.path);
+      return { currentPath: raw.path, entries };
     },
 
     joinPath(dir: string, name: string) {

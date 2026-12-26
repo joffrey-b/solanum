@@ -8,6 +8,7 @@ import {
   Download, Upload, ExternalLink, Move, CheckSquare, Square, Search, Star,
 } from "lucide-react";
 import { FileEntry, FileProvider } from "../fs/types";
+import { resolveLocal } from "../fs/localProvider";
 import { useConfirm, useOverwritePrompt, OverwriteChoice } from "../ui/confirm";
 import { IS_ANDROID } from "../util/platform";
 import { visibleName } from "../util/visibleName";
@@ -174,6 +175,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   // Nautilus's location bars toggle between the two.
   const [pathEditing, setPathEditing] = useState(false);
   const pathInputRef = useRef<HTMLInputElement>(null);
+  const crumbsRef = useRef<HTMLDivElement>(null);
   // onBlur below delays closing the dropdown/edit mode so a click on a
   // suggestion has time to register first — but that's a bare setTimeout,
   // so refocusing the input inside that window (e.g. clicking straight back
@@ -407,7 +409,9 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       try {
         const result = await provider.list(probe);
         setLookaheadEntries(result.entries);
-        setLookaheadParent(result.currentPath);
+        // As it was typed: that is what it is compared with, and where the folder
+        // really is may read otherwise.
+        setLookaheadParent(probe);
       } catch { /* parent doesn't exist (yet) — suggestions just stay empty */ }
     }, 220);
     return () => clearTimeout(t);
@@ -591,30 +595,15 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       let cancelled = false;
       for (const p of paths) {
         if (cancelled) break;
-        const name = p.split(/[\\/]/).pop() || "file";
-        notify(`Uploading ${name}...`, "info");
         try {
-          // The drag-drop event gives us raw paths with no metadata, so a
-          // dropped folder needs its own stat before we know which
-          // backend command applies — sftp_upload_dir (parent dir, no
-          // name appended — it hangs the source basename underneath
-          // itself) vs sftp_upload_file (full target path).
-          let isDir = false;
-          try { isDir = await invoke<boolean>("local_path_is_dir", { path: p }); }
-          catch { /* stat failed — fall through and try the file path; the upload itself will surface a clear error */ }
-          const res = isDir
-            ? await transferWithOverwriteCheck(
-                (ow) => invoke("sftp_upload_dir", { sessionId, localPath: p, remotePath: dir, overwrite: ow }),
-                name, "upload", paths.length, batch, overwritePrompt, true
-              )
-            : await transferWithOverwriteCheck(
-                (ow) => invoke("sftp_upload_file", {
-                  sessionId, localPath: p,
-                  remotePath: dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`,
-                  overwrite: ow,
-                }),
-                name, "upload", paths.length, batch, overwritePrompt, false
-              );
+          // A dropped path may be a link and says nothing of what it is.
+          const { path: localPath, isDir, name } = await resolveLocal(p);
+          notify(`Uploading ${name}...`, "info");
+          const remotePath = dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+          const res = await transferWithOverwriteCheck(
+            (ow) => invoke(isDir ? "sftp_upload_dir" : "sftp_upload_file", { sessionId, localPath, remotePath, overwrite: ow }),
+            name, "upload", paths.length, batch, overwritePrompt, isDir
+          );
           if (res === "done") notify(`Uploaded ${name}`, "success");
           if (res === "cancelled") { cancelled = true; notify("Upload batch cancelled", "info"); }
         } catch (err: any) {
@@ -626,6 +615,10 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
   );
 
   // ---- modals -----------------------------------------------------------------
+
+  // A folder typed as the destination of a move, without a slash at its end.
+  const typedDir = async (dir: string) =>
+    provider.id === "local" ? (await resolveLocal(dir)).path : dir.replace(/[\\/]+$/, "");
 
   const submitModal = async () => {
     if (!modal) return;
@@ -641,7 +634,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         // bulk-move semantics so users have a single mental model). We
         // append the entry's own name so the item keeps its filename. To
         // change the filename, the user picks "Rename" instead.
-        const destDir = v1.replace(/[\\/]+$/, "");
+        const destDir = await typedDir(v1);
         const dest = provider.joinPath(destDir, entry.name);
         if (dest === entry.path) throw new Error("Destination is the current location — nothing to move.");
         await provider.rename(entry.path, dest);
@@ -649,7 +642,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       } else if (type === "move-bulk" && v1) {
         // v1 is the destination *directory*; each selected item keeps its
         // own name under it.
-        const dest = v1.replace(/[\\/]+$/, "");
+        const dest = await typedDir(v1);
         const items = sortedEntries.filter(e => selected.has(e.path));
         let count = 0;
         for (const it of items) {
@@ -756,9 +749,8 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
       // blocks it, app-scoped external files). Users can navigate from
       // there if they want a different subfolder.
       try {
-        dest = IS_ANDROID
-          ? ((await invoke<string>("android_default_local_dir")) || undefined)
-          : ((await invoke<string | null>("select_local_folder")) || undefined);
+        const picked = await invoke<string | null>(IS_ANDROID ? "android_default_local_dir" : "select_local_folder");
+        dest = picked ? (await resolveLocal(picked)).path : undefined;
       } catch (err: any) { notify(`Pick folder failed: ${err}`, "error"); return; }
       if (!dest) return;
     }
@@ -829,10 +821,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     for (const e of items) {
       if (cancelled) break;
       try {
-        // For files we pass the remote target as a full file path; for dirs
-        // we pass the remote PARENT and sftp_upload_dir hangs the source
-        // basename underneath it (same convention as sftp_download_dir).
-        const remotePath = e.isDir ? trimmed : `${trimmed}/${e.name}`;
+        const remotePath = `${trimmed}/${e.name}`;
         const cmd = e.isDir ? "sftp_upload_dir" : "sftp_upload_file";
         const res = await transferWithOverwriteCheck(
           (ow) => invoke(cmd, { sessionId, localPath: e.path, remotePath, overwrite: ow }),
@@ -867,16 +856,11 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         picked = await invoke<string[]>("select_local_files");
       } catch (err: any) { notify(`Pick files failed: ${err}`, "error"); return; }
       if (!picked.length) return;
-      const items: FileEntry[] = picked.map((p) => ({
-        path: p,
-        // provider.pathSep, not a hardcoded [\\/] class: this pane is
-        // always the LOCAL one (the only one that renders this button), so
-        // splitting on both separators would wrongly treat a literal
-        // backslash in a POSIX filename as a path separator and truncate it.
-        name: p.slice(p.lastIndexOf(provider.pathSep) + 1) || p,
-        isDir: false,
-        size: 0,
-      }));
+      const items: FileEntry[] = [];
+      for (const p of picked) {
+        try { items.push({ ...(await resolveLocal(p)), size: 0 }); }
+        catch (err: any) { notify(`Upload failed for ${p}: ${err}`, "error"); }
+      }
       await uploadItems(items);
     } finally {
       setPickerBusy(false);
@@ -957,6 +941,10 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
     }
     return segments;
   })();
+  // Where there is no room for the whole path, its end says which folder this is.
+  useLayoutEffect(() => {
+    if (crumbsRef.current) crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
+  }, [currentPath, pathEditing]);
 
   // ---- sorting ----------------------------------------------------------------
 
@@ -1130,13 +1118,18 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
         }`}>{notification.msg}</div>
       )}
 
-      {/* Header */}
-      <div className="w-full flex items-center justify-between gap-1.5 p-1.5 bg-[#121214] border border-white/5 rounded-lg shrink-0 shadow-lg">
+      {/* Header. In a narrow pane (the panel's default width, a phone held
+          upright) the path takes a second row: on one, the buttons would lie
+          over each other and leave it no room. The container is this bar and
+          not the pane, whose dialogs are placed by the window; its menus lie
+          over the bar of the selection (z-20). */}
+      <div className="w-full shrink-0 relative z-[25] [container-type:inline-size]">
+      <div className="w-full flex items-center justify-between gap-1.5 p-1.5 bg-[#121214] border border-white/5 rounded-lg shadow-lg [@container(max-width:420px)]:flex-wrap">
         <span className="text-[10px] font-black uppercase tracking-widest text-zinc-300 px-1.5 shrink-0">
           {provider.label}
         </span>
-        <div className="h-5 w-px bg-white/10 shrink-0" />
-        <div className="flex-1 flex items-center gap-1.5 min-w-0 relative">
+        <div className="h-5 w-px bg-white/10 shrink-0 [@container(max-width:420px)]:hidden" />
+        <div className="flex-1 flex items-center gap-1.5 min-w-0 relative [@container(max-width:420px)]:order-last [@container(max-width:420px)]:basis-full">
           <button onClick={goUp} title="Up" className="p-1 rounded bg-white/[0.04] border border-white/10 text-zinc-200 hover:bg-white/10 shrink-0">
             <ArrowUp size={11} />
           </button>
@@ -1217,6 +1210,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             // drops into the same text input as before, for typing an exact
             // path or pasting one in.
             <div
+              ref={crumbsRef}
               onClick={startEditingPath}
               title="Click to type a path"
               className="flex-1 h-6 px-1.5 bg-white/[0.04] border border-white/10 rounded flex items-center gap-0.5 overflow-x-auto no-scrollbar cursor-text whitespace-nowrap"
@@ -1299,7 +1293,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             <RefreshCw size={11} />
           </button>
         </div>
-        <div className="h-5 w-px bg-white/10 shrink-0" />
+        <div className="h-5 w-px bg-white/10 shrink-0 [@container(max-width:420px)]:hidden" />
         <div className="flex items-center gap-1 shrink-0 relative">
           {provider.id === "local" && (
             <button
@@ -1436,6 +1430,7 @@ const FilePanel = forwardRef<FilePanelHandle, FilePanelProps>(({
             {allSelected ? <CheckSquare size={11} /> : <Square size={11} />}
           </button>
         </div>
+      </div>
       </div>
 
       {/* Filter row — always visible, narrow (24 px). Lets the user trim

@@ -271,31 +271,27 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
         <div className="p-6 flex-1 overflow-y-auto custom-scrollbar space-y-6">
           {formError && <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-red-500 text-[12px] font-bold">{formError}</div>}
 
-          {/* SSH, a serial port or RDP. Serial and RDP are desktop only
-              (owner decisions 2026-11-13, 2026-11-15); on Android a server of
-              either kind made on a computer still shows what it is, without
-              the choice. */}
-          {(!IS_ANDROID || isSerial || isRdp) && (
-            <div className="flex items-center gap-1 p-1 bg-[#1a1a1e] rounded-lg border border-white/10 w-fit" role="radiogroup" aria-label="Connection">
-              {(["ssh", "serial", "rdp"] as const).map((kind) => (
-                <button
-                  key={kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={newNode.connectionType === kind}
-                  disabled={IS_ANDROID}
-                  onClick={() => setKind(kind)}
-                  className={`h-7 px-3 rounded-md text-[10.5px] font-bold uppercase tracking-wider transition-all ${
-                    newNode.connectionType === kind
-                      ? "bg-primary/15 text-primary border border-primary/30"
-                      : "text-zinc-400 border border-transparent hover:text-white hover:bg-white/[0.04]"
-                  }`}
-                >
-                  {kind === "ssh" ? "SSH" : kind === "serial" ? "Serial" : "RDP"}
-                </button>
-              ))}
-            </div>
-          )}
+          {/* SSH, a serial port or RDP. Android has no serial port an app may
+              open (owner decision 2026-11-13): there a serial server made on a
+              computer shows what it is, without the choice. */}
+          <div className="flex items-center gap-1 p-1 bg-[#1a1a1e] rounded-lg border border-white/10 w-fit" role="radiogroup" aria-label="Connection">
+            {(!IS_ANDROID ? (["ssh", "serial", "rdp"] as const) : isSerial ? (["serial"] as const) : (["ssh", "rdp"] as const)).map((kind) => (
+              <button
+                key={kind}
+                type="button"
+                role="radio"
+                aria-checked={newNode.connectionType === kind}
+                onClick={() => setKind(kind)}
+                className={`h-7 px-3 rounded-md text-[10.5px] font-bold uppercase tracking-wider transition-all ${
+                  newNode.connectionType === kind
+                    ? "bg-primary/15 text-primary border border-primary/30"
+                    : "text-zinc-400 border border-transparent hover:text-white hover:bg-white/[0.04]"
+                }`}
+              >
+                {kind === "ssh" ? "SSH" : kind === "serial" ? "Serial" : "RDP"}
+              </button>
+            ))}
+          </div>
 
           <div className="grid grid-cols-1 gap-4">
             <div className="space-y-1.5">
@@ -467,7 +463,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   }
                 }}
               >
-                <option value="fit" className="bg-[#1a1a1e]">Fit the tab</option>
+                <option value="fit" className="bg-[#1a1a1e]">{IS_ANDROID ? "Fit the screen" : "Fit the tab"}</option>
                 {COMMON_SIZES.map(([w, h]) => <option key={`${w}x${h}`} value={`${w}x${h}`} className="bg-[#1a1a1e]">{w} × {h}</option>)}
                 <option value="custom" className="bg-[#1a1a1e]">Other size…</option>
               </select>
@@ -492,6 +488,8 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
             <p className="text-[10.5px] text-zinc-500 leading-snug -mt-1">
               {newNode.rdp?.width
                 ? "The desktop keeps this size; a smaller tab shows it scaled down."
+                : IS_ANDROID
+                ? "The desktop takes the shape of this screen held sideways, however you hold it."
                 : "The desktop takes the tab's size when you connect."}
             </p>
             <div className="flex items-center justify-between gap-3">
@@ -513,12 +511,16 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </button>
             </div>
             {([
-              ["hidpi", "Match this screen's scale", "On a scaled screen (125 %, 150 %…), a desktop that fits the tab uses the screen's own pixels and Windows' scaling, so text is sharp at its usual size."],
-              ["clipboard", "Share the clipboard", "Text and pictures go both ways. The server gets what is in your clipboard each time you come back to its desktop, and can put text or pictures in your clipboard while you use it."],
-              ...(newNode.rdp?.clipboard
+              ["hidpi", "Match this screen's scale", IS_ANDROID
+                ? "The desktop uses the screen's own pixels and Windows' scaling, so text is sharp. Turn it off for xrdp, which does not scale: the desktop then has fewer, larger pixels, which also helps on a slow link."
+                : "On a scaled screen (125 %, 150 %…), a desktop that fits the tab uses the screen's own pixels and Windows' scaling, so text is sharp at its usual size."],
+              ["clipboard", "Share the clipboard", IS_ANDROID
+                ? "Text goes both ways. The server gets the text in your clipboard each time you come back to its desktop, and can put text in your clipboard while you use it."
+                : "Text and pictures go both ways. The server gets what is in your clipboard each time you come back to its desktop, and can put text or pictures in your clipboard while you use it."],
+              ...(newNode.rdp?.clipboard && !IS_ANDROID
                 ? [["files", "Files in the clipboard", "Copy files here and paste them there (Ctrl+C, Ctrl+V), and back. The server can fetch the files you copied each time you come back to its desktop; files copied there are fetched while you use it, ready to paste."]]
                 : []),
-              ["sound", "Play the server's sound", "The remote desktop's sound plays on this computer."],
+              ["sound", "Play the server's sound", `The remote desktop's sound plays on this ${IS_ANDROID ? "device" : "computer"}.`],
             ] as [RdpSwitch, string, string][]).map(([key, label, hint]) => (
               <div key={key} className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -538,8 +540,9 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               </div>
             ))}
             {/* Monitors: the tab, and the others in windows of their own
-                (Windows maximises and snaps per monitor). */}
-            <div className="space-y-1">
+                (Windows maximises and snaps per monitor). Not on Android, nor
+                is the shared folder below: their saved values stay. */}
+            {!IS_ANDROID && <div className="space-y-1">
               <div className="flex justify-between items-center gap-3">
                 <label className="text-[11px] font-bold text-zinc-400 shrink-0">Monitors</label>
                 <select
@@ -555,7 +558,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
               <p className="text-[10.5px] text-zinc-500 leading-snug">
                 The server sees real monitors: windows maximise and snap on each. Each one after the first opens in a window of its own, which you can put on another screen and make full screen.
               </p>
-            </div>
+            </div>}
             {/* The layout the server applies to the keys (sent as physical
                 keys). Windows has its own; xrdp would take US. */}
             <div className="space-y-1">
@@ -566,20 +569,22 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   value={newNode.rdp?.keyboardLayout ?? 0}
                   onChange={(e) => setNewNode({ ...newNode, rdp: { ...newNode.rdp, keyboardLayout: Number(e.target.value) } })}
                 >
-                  <option value={0} className="bg-[#1a1a1e]">The server's own</option>
+                  <option value={0} className="bg-[#1a1a1e]">{IS_ANDROID ? "Your phone's language" : "The server's own"}</option>
                   {KEYBOARD_LAYOUTS.map((k) => (
                     <option key={k.id} value={k.id} className="bg-[#1a1a1e]">{k.label}</option>
                   ))}
                 </select>
               </div>
               <p className="text-[10.5px] text-zinc-500 leading-snug">
-                Choose your keyboard's layout if the server types the wrong characters: xrdp otherwise uses US English. Windows uses its own unless you choose one, which it then loads for the session.
+                {IS_ANDROID
+                  ? "The server is told this layout: shortcuts press its keys, and so does all typing on a server that takes no characters. Choose another if they come out wrong."
+                  : "Choose your keyboard's layout if the server types the wrong characters: xrdp otherwise uses US English. Windows uses its own unless you choose one, which it then loads for the session."}
               </p>
             </div>
             {/* A folder of this computer the server sees as a drive. Rust
                 checks it again when connecting (not your home folder, not a
                 system folder), and refuses writes unless they are allowed. */}
-            <div className="space-y-1.5">
+            {!IS_ANDROID && <div className="space-y-1.5">
               <div className="flex justify-between items-center gap-3">
                 <label className="text-[11px] font-bold text-zinc-400 shrink-0">Shared folder</label>
                 <div className="flex items-center gap-2 min-w-0">
@@ -593,7 +598,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                         const picked: string | null = await invoke("pick_local_directory");
                         if (picked) setNewNode({ ...newNode, rdp: { ...newNode.rdp, drive: picked } });
                       } catch {
-                        /* no picker here (Android): nothing to share */
+                        /* no folder picked */
                       }
                     }}
                     className="h-7 px-2.5 shrink-0 rounded-md text-[11px] font-bold text-zinc-300 border border-white/10 hover:bg-white/10 transition-all"
@@ -632,7 +637,7 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                   </button>
                 </div>
               )}
-            </div>
+            </div>}
             <div className="space-y-1">
               <div className="flex justify-between items-center gap-3">
                 <label className="text-[11px] font-bold text-zinc-400 shrink-0">Performance</label>
@@ -751,6 +756,33 @@ const AddNodePanel = ({ isOpen, onClose, newNode, setNewNode, onSave, credential
                 <span
                   className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${
                     newNode.legacyAlgorithms ? "translate-x-5" : "translate-x-0"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {/* Compress: zlib after login, for this server's own connections (a
+                jump host's never are). Applies from the node's next connection. */}
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[11px] font-bold text-zinc-300">Compress</div>
+                <div className="text-[10.5px] text-zinc-500 leading-snug">
+                  For text over a slow link. Slows file transfers on a fast one. Leave it off if you browse the web through this server's tunnels, or if other people use them.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNewNode({ ...newNode, compression: !newNode.compression })}
+                role="switch"
+                aria-label="Compress"
+                aria-checked={!!newNode.compression}
+                className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${
+                  newNode.compression ? "bg-primary" : "bg-white/10"
+                }`}
+              >
+                <span
+                  className={`absolute top-0.5 left-0.5 w-5 h-5 bg-zinc-100 rounded-full shadow transition-transform ${
+                    newNode.compression ? "translate-x-5" : "translate-x-0"
                   }`}
                 />
               </button>

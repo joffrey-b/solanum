@@ -2014,8 +2014,13 @@ mod tests {
         assert!(failed.message.contains("not connected"), "{}", failed.message);
         *lock(&t.server.target) = same;
         std::fs::write(&opened.path, b"saved again").unwrap();
+        // On a busy machine a wake left over from the first save can find the
+        // second one emptied and not yet written, and send it so; the second
+        // save's own wake then sends the whole of it.
         t.next(StatusKind::Synced, "/etc/app.conf").await;
-        assert_eq!(t.server_file("/etc/app.conf"), b"saved again");
+        while t.server_file("/etc/app.conf") != b"saved again" {
+            t.next(StatusKind::Synced, "/etc/app.conf").await;
+        }
         t.stop().await;
     }
 

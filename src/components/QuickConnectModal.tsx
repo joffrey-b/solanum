@@ -28,7 +28,7 @@ interface Props {
   /// A serial port (desktop only): saved as a node, then opened. Rejects
   /// with the reason the node could not be saved.
   onSerialConnect?: (settings: SerialSettings) => Promise<void>;
-  /// An RDP server (desktop only): saved as a node with its own login, then
+  /// An RDP server: saved as a node with its own login, then
   /// opened. Rejects with the reason the node could not be saved.
   onRdpConnect?: (target: { host: string; port: number; username: string; password: string }) => Promise<void>;
 }
@@ -37,7 +37,7 @@ type Kind = "ssh" | "serial" | "rdp";
 
 const QuickConnectModal = ({ isOpen, onClose, onConnect, onSerialConnect, onRdpConnect }: Props) => {
   const serialOffered = !!onSerialConnect && !IS_ANDROID;
-  const rdpOffered = !!onRdpConnect && !IS_ANDROID;
+  const rdpOffered = !!onRdpConnect;
   const kinds: Kind[] = ["ssh", ...(serialOffered ? ["serial" as const] : []), ...(rdpOffered ? ["rdp" as const] : [])];
   const [kind, setKind] = useState<Kind>("ssh");
   const [serial, setSerial] = useState<SerialSettings>(defaultSerial());

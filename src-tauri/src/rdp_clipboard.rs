@@ -1,5 +1,5 @@
 //! The clipboard of an RDP session (schema 9's `rdp_clipboard`, on by
-//! default; desktop only).
+//! default).
 //!
 //! What crosses: text (`CF_UNICODETEXT`), pictures (`CF_DIB`) and, with the
 //! server's `rdp_files` setting, files and folders (`rdp_files.rs`).
@@ -216,7 +216,6 @@ pub(crate) enum Act {
 }
 
 /// The clipboard side of a session, across its connections.
-#[derive(Default)]
 pub(crate) struct Clip {
     /// What was last read here, offered to the server.
     offered: Option<LocalContent>,
@@ -239,6 +238,16 @@ pub(crate) struct Clip {
     waiting: Option<ClipboardFormatId>,
     /// Files may cross (the server's `rdp_files` setting).
     files: bool,
+    /// The clipboard here has no pictures (a phone's).
+    text_only: bool,
+    /// The largest text taken or offered (UTF-16 bytes; `Device::max_clip_text`).
+    max_text: usize,
+    /// What the user should know (`take_notice`), and what was said on this
+    /// connection: each thing once, or a server that copies without end could
+    /// keep a notice over its desktop.
+    notice: Option<String>,
+    said_picture: bool,
+    said_long: bool,
     /// The files and folders offered, as announced (`Offered`).
     offered_files: Option<Offered>,
     /// The file list format of the last copy made on the server.
@@ -252,7 +261,25 @@ pub(crate) struct Clip {
 
 impl Clip {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Clip {
+            offered: None,
+            last: None,
+            active: false,
+            started: false,
+            ready: false,
+            announce_when_ready: false,
+            asked: None,
+            waiting: None,
+            files: false,
+            text_only: false,
+            max_text: MAX_TEXT_BYTES,
+            notice: None,
+            said_picture: false,
+            said_long: false,
+            offered_files: None,
+            file_list: None,
+            landed: None,
+        }
     }
 
     /// Whether files may cross (the server's setting, for this connection).
@@ -261,6 +288,18 @@ impl Clip {
         if !files {
             self.offered_files = None;
         }
+    }
+
+    /// Whether pictures may cross, and the largest text (this device's
+    /// clipboard).
+    pub(crate) fn set_limits(&mut self, pictures: bool, max_text: usize) {
+        self.text_only = !pictures;
+        self.max_text = max_text;
+    }
+
+    /// What to show over the desktop, if anything new.
+    pub(crate) fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     /// The files offered, when files are what is offered.
@@ -276,6 +315,8 @@ impl Clip {
         self.asked = None;
         self.waiting = None;
         self.file_list = None;
+        self.said_picture = false;
+        self.said_long = false;
     }
 
     /// The formats of what is offered to the server.
@@ -299,6 +340,8 @@ impl Clip {
         let landed = self.landed.take();
         let content = content.map(LocalContent::bounded).map(|c| match c {
             LocalContent::Files(_) if !self.files => LocalContent::Empty,
+            LocalContent::Image(_) if self.text_only => LocalContent::Empty,
+            LocalContent::Text(t) if t.len() > self.max_text / 2 => LocalContent::Empty,
             other => other,
         });
         if let Some(content) = content {
@@ -400,7 +443,11 @@ impl Clip {
     /// active: then it is asked for once the tab is).
     pub(crate) fn on_remote_copy(&mut self, formats: &[ClipboardFormatId], file_list: Option<ClipboardFormatId>) -> Option<ClipboardFormatId> {
         self.file_list = file_list.filter(|_| self.files);
-        self.waiting = self.file_list.or_else(|| [ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_DIB].into_iter().find(|f| formats.contains(f)));
+        let wanted: &[ClipboardFormatId] = if self.text_only { &[ClipboardFormatId::CF_UNICODETEXT] } else { &[ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_DIB] };
+        self.waiting = self.file_list.or_else(|| wanted.iter().copied().find(|f| formats.contains(f)));
+        if self.waiting.is_none() && self.text_only && self.active && formats.contains(&ClipboardFormatId::CF_DIB) && !std::mem::replace(&mut self.said_picture, true) {
+            self.notice = Some("A picture was copied on the server: on a phone, only text comes here.".into());
+        }
         self.fetch_waiting()
     }
 
@@ -427,8 +474,13 @@ impl Clip {
             return Err("The server sent no list of the files copied there.".into());
         }
         let content = if format == ClipboardFormatId::CF_UNICODETEXT {
-            if data.len() > MAX_TEXT_BYTES {
-                return Err(format!("The text copied on the server is over {} MiB: not copied here.", MAX_TEXT_BYTES >> 20));
+            if data.len() > self.max_text {
+                let most = if self.max_text >= 1 << 20 { format!("{} MiB", self.max_text >> 20) } else { format!("{} KiB", self.max_text >> 10) };
+                let why = format!("The text copied on the server is over {most}: not copied here.");
+                if self.active && !std::mem::replace(&mut self.said_long, true) {
+                    self.notice = Some(why.clone());
+                }
+                return Err(why);
             }
             LocalContent::Text(utf16_text(&data))
         } else {
@@ -531,6 +583,78 @@ mod tests {
         let mut clip = ready();
         clip.focus(true, None);
         clip
+    }
+
+    /// A clipboard without pictures (Android's): one copied on the server is
+    /// not asked for, one read here is nothing, and text goes both ways.
+    #[test]
+    fn a_text_only_clipboard_neither_takes_nor_gives_pictures() {
+        let (text, dib) = (ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_DIB);
+        let mut clip = Clip::new();
+        clip.set_limits(false, 512 << 10);
+        clip.on_start();
+        clip.on_ready();
+        assert_eq!(clip.focus(true, Some(LocalContent::Text("here".into()))), vec![Act::Announce]);
+        assert_eq!(clip.on_remote_copy(&[dib], None), None);
+        assert!(clip.take_notice().unwrap().contains("only text"));
+        assert_eq!(clip.on_remote_copy(&[dib], None), None);
+        assert_eq!(clip.take_notice(), None, "said once: a server could copy without end");
+        assert_eq!(clip.on_remote_copy(&[dib, text], None), Some(text));
+        assert_eq!(clip.take_notice(), None);
+        // Not read (Android refused) is not empty: what was offered stays.
+        assert!(clip.focus(true, None).is_empty());
+        assert_eq!(clip.formats().len(), 1, "the text is still offered");
+        let picture = LocalContent::Image(Rgba { width: 1, height: 1, pixels: vec![0; 4] });
+        clip.focus(true, Some(picture));
+        assert!(clip.formats().is_empty());
+
+        let mut usual = Clip::new();
+        usual.on_ready();
+        usual.focus(true, None);
+        assert_eq!(usual.on_remote_copy(&[dib], None), Some(dib), "a computer takes it");
+        assert_eq!(usual.take_notice(), None);
+
+        // A copy made while the desktop is not in use is not said over it,
+        // and a new connection may say it again.
+        clip.connected();
+        clip.on_ready();
+        clip.focus(false, None);
+        clip.on_remote_copy(&[dib], None);
+        assert_eq!(clip.take_notice(), None);
+        clip.focus(true, None);
+        clip.on_remote_copy(&[dib], None);
+        assert!(clip.take_notice().is_some());
+    }
+
+    /// A phone's clipboard is one small message to Android: longer text is
+    /// neither taken (refused before it is converted, and said once) nor
+    /// offered.
+    #[test]
+    fn text_past_what_a_device_takes_stays_where_it_is() {
+        let limit = crate::rdp::Device::PHONE.max_clip_text;
+        let mut clip = Clip::new();
+        clip.set_limits(false, limit);
+        clip.on_start();
+        clip.on_ready();
+        clip.focus(true, None);
+        let answer = |clip: &mut Clip, bytes: usize| {
+            assert!(clip.on_remote_copy(&[ClipboardFormatId::CF_UNICODETEXT], None).is_some());
+            clip.on_data_response(false, b"a\0".repeat(bytes / 2))
+        };
+        let Ok(Some(LocalContent::Text(most))) = answer(&mut clip, limit) else { panic!("the most it takes") };
+        assert_eq!(most.len(), limit / 2);
+        assert_eq!(clip.take_notice(), None);
+        let why = answer(&mut clip, limit + 2).unwrap_err();
+        assert!(why.contains("512 KiB"), "{why}");
+        assert_eq!(clip.take_notice(), Some(why.clone()));
+        assert_eq!(answer(&mut clip, limit + 2), Err(why));
+        assert_eq!(clip.take_notice(), None, "said once");
+
+        clip.focus(true, Some(LocalContent::Text("b".repeat(limit / 2))));
+        assert_eq!(clip.formats().len(), 1);
+        clip.focus(true, Some(LocalContent::Text("b".repeat(limit / 2 + 1))));
+        assert!(clip.formats().is_empty(), "too long: nothing is offered");
+        assert_eq!(crate::rdp::Device::COMPUTER.max_clip_text, MAX_TEXT_BYTES);
     }
 
     /// Text here is announced when the tab is shown, once until it changes,

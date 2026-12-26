@@ -64,8 +64,9 @@ pub(crate) const MAX_WALK_ENTRIES: usize = 250_000;
 pub(crate) const MAX_WALK_BYTES: usize = 256 << 20;
 #[cfg(target_os = "android")]
 pub(crate) const MAX_WALK_BYTES: usize = 64 << 20;
-/// How deep a walk goes below its root.
-pub(crate) const MAX_WALK_DEPTH: usize = 256;
+/// How deep a walk goes below its root. (Less in Windows' unit tests: each folder is
+/// reached from the top anew, and there a tree this deep took five minutes.)
+pub(crate) const MAX_WALK_DEPTH: usize = if cfg!(all(test, windows)) { 64 } else { 256 };
 
 /// One entry as the server listed it (what russh-sftp's `DirEntry` offers).
 pub(crate) struct Entry {

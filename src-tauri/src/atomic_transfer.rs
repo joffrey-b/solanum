@@ -25,8 +25,13 @@
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
-use std::path::{Path, PathBuf};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+use crate::inside::{self, Entry, Folder, Kind, Root};
 
 /// Chunk size for streaming: large enough to keep the SSH window busy on
 /// high-latency links, small enough for smooth progress and quick cancels.
@@ -87,11 +92,11 @@ pub(crate) type OnChunk<'a> = dyn FnMut(u64, &[u8]) -> bool + Send + 'a;
 pub(crate) struct ReplaceOptions<'a> {
     /// An existing file at the name may be replaced (otherwise `Exists`).
     pub allow_replace: bool,
-    /// Permission bits asked for when a file that did not exist is created;
-    /// `None`: the server's default. The server's umask still applies, as
-    /// rsync does for new files: never wider than these bits nor than what
-    /// the server allows new files.
-    pub new_file_mode: Option<u32>,
+    /// A file that did not exist is created with the local file's permission bits
+    /// (on Windows, which has none, with the server's default). The server's
+    /// umask still applies, as rsync does for new files: never wider than these
+    /// bits nor than what the server allows new files.
+    pub keep_mode: bool,
     /// Move the file being replaced here (its folder must exist) instead of
     /// deleting it. Not possible when the file is written in place. When that
     /// place is refused, the old file stays beside the target under its
@@ -154,10 +159,37 @@ fn random_hex(bytes: usize) -> String {
     hex::encode(buf)
 }
 
-async fn open_source(source: &Path) -> Result<tokio::fs::File, ReplaceError> {
-    tokio::fs::File::open(source)
-        .await
-        .map_err(|e| ReplaceError::Failed(format!("read {}: {e}", source.display())))
+/// What an upload sends.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Path(&'a Path),
+    /// Opened before the server was asked anything: it decides how long that takes.
+    Open(&'a std::fs::File),
+    /// A file that must be one of the folder `root`'s own when it is opened, not
+    /// one behind a link (`inside::open`): the server decides how long its
+    /// answers take until then.
+    Inside { root: &'a Root, path: &'a Path },
+}
+
+async fn open_source(source: Source<'_>) -> Result<tokio::fs::File, ReplaceError> {
+    let opened = match source {
+        Source::Path(path) => tokio::fs::File::open(path).await.map_err(|e| format!("read {}: {e}", path.display())),
+        Source::Open(file) => file.try_clone().map(tokio::fs::File::from_std).map_err(|e| format!("read the local file: {e}")),
+        Source::Inside { root, path } => inside::open_async(root, path).await,
+    };
+    opened.map_err(ReplaceError::Failed)
+}
+
+/// The permission bits of the open local file.
+#[cfg(unix)]
+async fn mode_of(local: &tokio::fs::File) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    local.metadata().await.ok().map(|meta| meta.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+async fn mode_of(_: &tokio::fs::File) -> Option<u32> {
+    None
 }
 
 /// Upload the local file `source` to `remote_path` without ever leaving a
@@ -172,23 +204,26 @@ pub(crate) async fn replace_remote_file(
     on_chunk: &mut OnChunk<'_>,
 ) -> Result<Replaced, ReplaceError> {
     let options = ReplaceOptions { allow_replace, ..ReplaceOptions::default() };
-    replace_remote_file_with(sftp, remote_path, source, &options, on_chunk).await
+    replace_remote_file_with(sftp, remote_path, Source::Path(source), &options, on_chunk).await
 }
 
 /// [`replace_remote_file`] with [`ReplaceOptions`].
 pub(crate) async fn replace_remote_file_with(
     sftp: &SftpSession,
     remote_path: &str,
-    source: &Path,
+    source: Source<'_>,
     options: &ReplaceOptions<'_>,
     on_chunk: &mut OnChunk<'_>,
 ) -> Result<Replaced, ReplaceError> {
-    match plan_target(sftp, remote_path, options.allow_replace).await? {
-        Target::New(path) => write_through_part(sftp, &path, None, source, options, on_chunk).await,
+    let target = plan_target(sftp, remote_path, options.allow_replace).await?;
+    // Once: its mode and its content are the same file's.
+    let mut local = open_source(source).await?;
+    match target {
+        Target::New(path) => write_through_part(sftp, &path, None, &mut local, options, on_chunk).await,
         Target::Existing { path, attrs } => {
-            write_through_part(sftp, &path, Some(attrs), source, options, on_chunk).await
+            write_through_part(sftp, &path, Some(attrs), &mut local, options, on_chunk).await
         }
-        Target::InPlace { path, why } => write_in_place(sftp, &path, source, options, on_chunk, why).await,
+        Target::InPlace { path, why } => write_in_place(sftp, &path, &mut local, options, on_chunk, why).await,
     }
 }
 
@@ -248,7 +283,7 @@ async fn write_through_part(
     sftp: &SftpSession,
     target: &str,
     existing: Option<FileAttributes>,
-    source: &Path,
+    local: &mut tokio::fs::File,
     options: &ReplaceOptions<'_>,
     on_chunk: &mut OnChunk<'_>,
 ) -> Result<Replaced, ReplaceError> {
@@ -257,7 +292,8 @@ async fn write_through_part(
     let part = join_remote(dir, &hidden_sibling_name(name, "solanum-part"));
     let mode = match &existing {
         Some(attrs) => attrs.permissions.map(|p| p & 0o7777),
-        None => options.new_file_mode.map(|m| m & 0o777),
+        None if options.keep_mode => mode_of(local).await,
+        None => None,
     };
 
     // Created exclusively, never readable by more people than the target.
@@ -269,7 +305,7 @@ async fn write_through_part(
     {
         Ok(f) => f,
         Err(e) if existing.is_some() && status_code(&e) == Some(StatusCode::PermissionDenied) => {
-            return write_in_place(sftp, target, source, options, on_chunk, "its folder is not writable").await;
+            return write_in_place(sftp, target, local, options, on_chunk, "its folder is not writable").await;
         }
         Err(e) => {
             // No answer (a timeout): the request may still reach the server
@@ -285,14 +321,11 @@ async fn write_through_part(
         if let Err(why) = keep_identity(&file, attrs, mode).await {
             drop(file);
             let _ = sftp.remove_file(&part).await;
-            return write_in_place(sftp, target, source, options, on_chunk, why).await;
+            return write_in_place(sftp, target, local, options, on_chunk, why).await;
         }
     }
 
-    let written = match open_source(source).await {
-        Ok(mut local) => pump(&mut local, &mut file, on_chunk).await,
-        Err(e) => Err(e),
-    };
+    let written = pump(local, &mut file, on_chunk).await;
     // A replaced file gets its exact mode back; a new one keeps what it was
     // created with (the server's umask applied).
     let exact_mode = if existing.is_some() { mode } else { None };
@@ -359,7 +392,7 @@ async fn write_through_part(
             // The server refused and the file is where it was (a mount point,
             // an immutable file): write it in place, as before.
             Ok(_) if status_code(&e).is_some() => {
-                write_in_place(sftp, target, source, options, on_chunk, "it cannot be renamed (for example a mount point)").await
+                write_in_place(sftp, target, local, options, on_chunk, "it cannot be renamed (for example a mount point)").await
             }
             Ok(_) => Err(ReplaceError::Failed(format!("could not move {target} aside: {e}"))),
             // No answer came back, but the rename may have happened: put it back.
@@ -443,12 +476,13 @@ async fn finish_part(
 async fn write_in_place(
     sftp: &SftpSession,
     target: &str,
-    source: &Path,
+    local: &mut tokio::fs::File,
     options: &ReplaceOptions<'_>,
     on_chunk: &mut OnChunk<'_>,
     why: &'static str,
 ) -> Result<Replaced, ReplaceError> {
-    let mut local = open_source(source).await?;
+    // A part may have taken all of it already.
+    local.rewind().await.map_err(|e| ReplaceError::Failed(format!("read: {e}")))?;
     let mut file = sftp
         .open_with_flags(target, OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE)
         .await
@@ -457,7 +491,7 @@ async fn write_in_place(
         let go_on = on_chunk(offset, chunk);
         go_on || options.finish_in_place
     };
-    if let Err(e) = pump(&mut local, &mut file, &mut finishing).await {
+    if let Err(e) = pump(local, &mut file, &mut finishing).await {
         let _ = file.shutdown().await;
         return Err(e);
     }
@@ -485,13 +519,24 @@ async fn pump(
     }
 }
 
-/// A download in progress: `<name>.<hex>.part` beside the target, renamed over
-/// it by [`LocalPart::commit`]. Dropped without a commit (an error, a cancel),
-/// the part file is removed and the target was never touched.
+/// A download in progress: `<name>.<hex>.part` in the target's folder, put in
+/// its place by [`LocalPart::commit`]. Dropped without a commit (an error, a
+/// cancel), the part file is removed and the target was never touched.
+///
+/// The folder is held open from the start, and everything is done in it by name:
+/// whatever is at its path by then, a link most of all, nothing lands elsewhere.
 pub(crate) struct LocalPart {
-    part: PathBuf,
-    target: PathBuf,
+    folder: Folder,
+    part: OsString,
+    target: OsString,
     file: Option<tokio::fs::File>,
+    /// The same open file: `file` may still be writing when it is dropped, and
+    /// Windows deletes a part through nothing else meanwhile.
+    own: Option<std::fs::File>,
+    /// The mode it gets, if that is known: the one of the very file it was
+    /// decided to replace, or one for the user alone. Otherwise what has the name
+    /// says it.
+    mode: Option<u32>,
     committed: bool,
 }
 
@@ -502,39 +547,108 @@ pub(crate) enum CommitError {
     Io(String),
 }
 
-impl LocalPart {
-    /// `target` must already be checked (`local_path::download_target`, or the
-    /// folder-download checks): the part goes in the same folder.
-    pub(crate) async fn create(target: &Path) -> std::io::Result<Self> {
-        let dir = target
-            .parent()
-            .ok_or_else(|| std::io::Error::other("the target has no folder"))?;
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut options = tokio::fs::OpenOptions::new();
-        // create_new: never follows or reuses something already there.
-        options.write(true).create_new(true);
-        // A file being replaced: the part is never readable by more people
-        // than the file it replaces (the umask may narrow it further; commit
-        // sets the exact mode).
-        #[cfg(unix)]
-        if let Some(mode) = replaced_mode(target) {
-            options.mode(mode);
-        }
-        for _ in 0..8 {
-            let part = dir.join(local_part_name(&name));
-            match options.open(&part).await {
-                Ok(file) => {
-                    return Ok(Self { part, target: target.to_path_buf(), file: Some(file), committed: false })
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        Err(std::io::Error::other("could not pick a free temporary name"))
+impl From<io::Error> for CommitError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+/// Why [`LocalPart::commit_over`] put nothing in place.
+#[derive(Debug)]
+pub(crate) enum CommitOverError {
+    /// The file to replace is not the one the decision was made about any more.
+    Changed,
+    /// The file to replace is gone.
+    Gone,
+    Commit(CommitError),
+}
+
+impl From<CommitError> for CommitOverError {
+    fn from(e: CommitError) -> Self {
+        Self::Commit(e)
+    }
+}
+
+/// A local file as it was when something was decided about it: another length
+/// or modification time means it changed since. Read with [`inside::look`], or
+/// from the open file ([`LocalPart::put`]), never from a folder listing's
+/// record, which may be older on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    pub(crate) fn of(there: &Entry) -> Self {
+        Self { len: there.len, modified: there.modified }
+    }
+}
+
+/// A local file that may be replaced: its stamp, and what also changes when
+/// another version is put there with the same length and time kept (`cp -p`,
+/// `rsync -t`). Only for a file nobody but the user touches in between: placing a
+/// download changes these on its own file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Exact {
+    stamp: Stamp,
+    changed: Option<SystemTime>,
+    /// Unix alone: some file servers make theirs up for Windows.
+    id: Option<crate::file_id::FileId>,
+    mode: Option<u32>,
+}
+
+impl Exact {
+    pub(crate) fn of(there: &Entry) -> Self {
+        Self { stamp: Stamp::of(there), changed: there.changed, id: there.id.filter(|_| cfg!(unix)), mode: there.mode }
     }
 
-    pub(crate) fn file(&mut self) -> &mut tokio::fs::File {
-        self.file.as_mut().expect("the part file is open until commit")
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+}
+
+impl LocalPart {
+    /// `target`, a name in `folder`, must already be checked
+    /// (`local_path::download_target`, or the folder download's and the mirror's
+    /// checks). `over`: the file it was decided to replace; `None`: whatever is
+    /// there by now.
+    pub(crate) async fn create(folder: Folder, target: &OsStr, over: Option<Exact>) -> io::Result<Self> {
+        Self::create_as(folder, target, over.and_then(|file| file.mode)).await
+    }
+
+    async fn create_as(folder: Folder, target: &OsStr, mode: Option<u32>) -> io::Result<Self> {
+        let target = target.to_os_string();
+        inside::aside(move || {
+            // A file being replaced: the part is never readable by more people
+            // than the file it replaces (the umask may narrow it further; `put`
+            // sets the exact mode).
+            let at_first = mode.or_else(|| folder.mode_to_keep(&target)).unwrap_or(0o666);
+            let mut part = Self { folder, part: OsString::new(), target, file: None, own: None, mode, committed: true };
+            for _ in 0..8 {
+                part.part = local_part_name(&part.target.to_string_lossy()).into();
+                match part.folder.create_part(&part.part, at_first) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    made => {
+                        let file = made?;
+                        part.committed = false;
+                        part.own = file.try_clone().ok();
+                        part.file = Some(tokio::fs::File::from_std(file));
+                        return Ok(part);
+                    }
+                }
+            }
+            Err(io::Error::other("could not pick a free temporary name"))
+        })
+        .await
+    }
+
+    /// Add `data`. It is written when this returns, not only on its way: a part
+    /// dropped then is gone at once.
+    pub(crate) async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().expect("the part file is open until commit");
+        file.write_all(data).await?;
+        file.flush().await
     }
 
     /// Put the finished part in place. `replace`: the user agreed to replace
@@ -542,59 +656,134 @@ impl LocalPart {
     /// which replaces a symlink there rather than writing through it).
     /// Otherwise nothing at the target is ever replaced: `Exists` if a file
     /// appeared meanwhile.
-    pub(crate) async fn commit(mut self, replace: bool) -> Result<(), CommitError> {
-        let io = |e: std::io::Error| CommitError::Io(e.to_string());
-        let mut file = self.file.take().expect("commit runs once");
-        file.flush().await.map_err(io)?;
-        if replace {
-            file.sync_all().await.map_err(io)?;
-        }
-        drop(file);
-        if replace {
-            // Overwriting used to truncate the file in place, which kept its
-            // mode (a 0600 file stays 0600). Setuid/setgid are not carried
-            // over: a write by its owner would have cleared them too.
-            #[cfg(unix)]
-            if let Some(mode) = replaced_mode(&self.target) {
-                use std::os::unix::fs::PermissionsExt;
-                tokio::fs::set_permissions(&self.part, std::fs::Permissions::from_mode(mode)).await.map_err(io)?;
-            }
-            tokio::fs::rename(&self.part, &self.target).await.map_err(io)?;
-        } else {
-            match tokio::fs::hard_link(&self.part, &self.target).await {
-                Ok(()) => {
-                    let _ = tokio::fs::remove_file(&self.part).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(CommitError::Exists),
-                Err(_) => {
-                    // No hard links here (FAT, some network shares): check, then rename.
-                    if tokio::fs::symlink_metadata(&self.target).await.is_ok() {
-                        return Err(CommitError::Exists);
-                    }
-                    tokio::fs::rename(&self.part, &self.target).await.map_err(io)?;
-                }
-            }
-        }
-        self.committed = true;
-        Ok(())
+    pub(crate) async fn commit(self, replace: bool) -> Result<(), CommitError> {
+        self.put(replace, None, |_, _| Ok(())).await.map(drop)
     }
+
+    /// Put the finished part in place of the file `over` describes, and of no
+    /// other: `Changed` or `Gone` if the target is not that file any more, looked
+    /// at as the last thing before the rename. `None`: there was no file, and
+    /// one that appeared meanwhile is kept (`Exists`). `mtime` (Unix seconds)
+    /// goes on the part before it can be seen: set later, it could land on
+    /// what the user saved in between. Answers with the stamp of what is there
+    /// now.
+    pub(crate) async fn commit_over(self, over: Option<Exact>, mtime: Option<u32>) -> Result<Stamp, CommitOverError> {
+        // A server that gives no time: the one it is finished at, written down,
+        // so that closing the file cannot move it (Windows, network shares) and
+        // the stamp holds.
+        let modified = mtime.map_or_else(SystemTime::now, |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs.into()));
+        self.put(over.is_some(), Some(modified), move |folder, target| {
+            let Some(expected) = over else { return Ok(()) };
+            match folder.look(target) {
+                Ok(there) if there.kind == Kind::File && Exact::of(&there) == expected => Ok(()),
+                Ok(_) => Err(CommitOverError::Changed),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Err(CommitOverError::Gone),
+                Err(e) => Err(CommitError::from(e).into()),
+            }
+        })
+        .await
+    }
+
+    /// The last things done to the complete part, all on the open file: another
+    /// user who can write in this folder may have put a link in its place, and
+    /// by its name a mode or a time would go to what that leads to. A part that
+    /// `replaces` a file takes its mode and is on the disk before it does.
+    /// `agreed`: what is looked at last, before it gets its name.
+    async fn put<E: From<CommitError> + Send + 'static>(
+        mut self,
+        replaces: bool,
+        modified: Option<SystemTime>,
+        agreed: impl FnOnce(&Folder, &OsStr) -> Result<(), E> + Send + 'static,
+    ) -> Result<Stamp, E> {
+        let mut file = self.file.take().expect("a part is committed once");
+        file.flush().await.map_err(CommitError::from)?;
+        let file = file.into_std().await;
+        let put = tokio::task::spawn_blocking(move || {
+            // On every way out the file is closed before the part is removed,
+            // which Windows needs: the last of these is dropped first.
+            let mut part = self;
+            let file = file;
+            if replaces {
+                take_mode(&file, part.mode.or_else(|| part.folder.mode_to_keep(&part.target))).map_err(CommitError::from)?;
+            }
+            if let Some(time) = modified {
+                // Best effort: without it the mirror's next start compares by content.
+                let _ = file.set_modified(time);
+            }
+            if replaces {
+                file.sync_all().map_err(CommitError::from)?;
+            }
+            let meta = file.metadata().map_err(CommitError::from)?;
+            agreed(&part.folder, &part.target)?;
+            // `file` alone from here on: `place` may have to close it.
+            drop(part.own.take());
+            match part.folder.place(file, &part.part, &part.target, replaces) {
+                Ok(()) => {
+                    part.committed = true;
+                    Ok(Stamp { len: meta.len(), modified: meta.modified().ok() })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(CommitError::Exists.into()),
+                Err(e) => Err(CommitError::from(e).into()),
+            }
+        });
+        put.await.unwrap_or_else(|e| Err(CommitError::Io(e.to_string()).into()))
+    }
+}
+
+/// The folder `target` is in, whatever links lead there, and its name.
+async fn followed(target: &Path) -> io::Result<(Folder, OsString)> {
+    let (Some(dir), Some(name)) = (target.parent().map(Path::to_path_buf), target.file_name()) else {
+        return Err(io::Error::other("the target has no folder"));
+    };
+    Ok((inside::aside(move || Folder::followed(&dir)).await?, name.to_os_string()))
+}
+
+/// Write `content` to the file the user has just picked in a "Save as" dialog,
+/// which follows links as every program does. What has the name there, a link most
+/// of all (the name offered can be guessed, and somebody else may have put one
+/// there), is replaced once everything is written, and never written through.
+/// `private`: for the user's eyes alone (Unix), whatever it replaces.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) async fn save_as(picked: &Path, content: &mut (impl AsyncRead + Unpin), private: bool) -> Result<(), String> {
+    let (folder, name) = followed(picked).await.map_err(|e| e.to_string())?;
+    let mut part = LocalPart::create_as(folder, &name, private.then_some(0o600)).await.map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        match content.read(&mut buf).await.map_err(|e| e.to_string())? {
+            0 => break,
+            n => part.write(&buf[..n]).await.map_err(|e| e.to_string())?,
+        }
+    }
+    part.commit(true).await.map_err(|e| match e {
+        CommitError::Exists => "a file with this name appeared meanwhile".into(),
+        CommitError::Io(e) => e,
+    })
 }
 
 impl Drop for LocalPart {
     fn drop(&mut self) {
         if !self.committed {
             drop(self.file.take());
-            let _ = std::fs::remove_file(&self.part);
+            let _ = match self.own.take() {
+                Some(own) => self.folder.discard(own, &self.part),
+                None => self.folder.remove(&self.part),
+            };
         }
     }
 }
 
-/// The permission bits (without setuid/setgid/sticky) of the regular file at
-/// `target`, following a link, if there is one.
+/// Overwriting used to truncate the file in place, which kept its mode (a 0600
+/// file stays 0600). Setuid/setgid are not carried over: a write by its owner
+/// would have cleared them too.
 #[cfg(unix)]
-fn replaced_mode(target: &Path) -> Option<u32> {
+fn take_mode(file: &std::fs::File, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(target).ok().filter(|m| m.is_file()).map(|m| m.permissions().mode() & 0o777)
+    mode.map_or(Ok(()), |mode| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+}
+
+#[cfg(not(unix))]
+fn take_mode(_: &std::fs::File, _: Option<u32>) -> io::Result<()> {
+    Ok(())
 }
 
 /// `<name>.<8 hex>.part`, or `solanum-<16 hex>.part` when that would not be a
@@ -612,6 +801,7 @@ fn local_part_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("solanum-atomic-{tag}-{}", random_hex(6)));
@@ -626,10 +816,84 @@ mod tests {
         v
     }
 
+    fn there(path: &Path) -> Entry {
+        Folder::followed(path.parent().unwrap()).unwrap().look(path.file_name().unwrap()).unwrap()
+    }
+
+    /// Where `part` is.
+    #[cfg(unix)]
+    fn at(part: &LocalPart) -> PathBuf {
+        part.folder.path().join(&part.part)
+    }
+
     async fn write_part(target: &Path, data: &[u8]) -> LocalPart {
-        let mut part = LocalPart::create(target).await.unwrap();
-        part.file().write_all(data).await.unwrap();
+        let (folder, name) = followed(target).await.unwrap();
+        let mut part = LocalPart::create(folder, &name, None).await.unwrap();
+        part.write(data).await.unwrap();
         part
+    }
+
+    /// The mirror's downloads replace only the file they were decided on: one
+    /// changed, gone or turned into a link since stays, and no part file is left.
+    /// What lands has the server's time from the first moment it is there.
+    #[tokio::test]
+    async fn a_download_replaces_only_the_file_it_was_compared_with() {
+        let dir = scratch("over");
+        let target = dir.join("a.txt");
+        let exact = |p: &Path| Exact::of(&there(p));
+        let at = |p: &Path| filetime::FileTime::from_last_modification_time(&std::fs::metadata(p).unwrap()).unix_seconds();
+
+        std::fs::write(&target, b"old").unwrap();
+        let compared = exact(&target);
+        let landed = write_part(&target, b"the server's").await.commit_over(Some(compared), Some(1_700_000_000)).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"the server's");
+        let landed_as = exact(&target);
+        assert_eq!((at(&target), landed), (1_700_000_000, landed_as.stamp()));
+
+        // Saved since: another length; the same length at another time; and
+        // (known only where the file's own identity is) the same of both, as
+        // a copy that keeps its times leaves it.
+        let same_time = |p: &Path| filetime::set_file_mtime(p, filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+        let saves: [(&[u8], bool); 3] = [(b"a save meanwhile", false), (b"THE SERVER'S", false), (b"THE server'S", true)];
+        for (saved, keeps_time) in saves.into_iter().filter(|s| cfg!(unix) || !s.1) {
+            // File times advance in steps of a few milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            std::fs::write(&target, saved).unwrap();
+            if keeps_time {
+                same_time(&target);
+                assert_eq!(exact(&target).stamp(), landed, "nothing but its identity tells it");
+            }
+            let refused = write_part(&target, b"the server's").await.commit_over(Some(landed_as), Some(1_700_000_000)).await;
+            assert!(matches!(refused, Err(CommitOverError::Changed)), "{refused:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), saved);
+        }
+        std::fs::remove_file(&target).unwrap();
+        let refused = write_part(&target, b"x").await.commit_over(Some(landed_as), None).await;
+        assert!(matches!(refused, Err(CommitOverError::Gone)), "{refused:?}");
+        assert!(names(&dir).is_empty(), "no part file and no target: {:?}", names(&dir));
+
+        // A folder, or a link, where the file was.
+        std::fs::create_dir(&target).unwrap();
+        assert!(matches!(write_part(&target, b"x").await.commit_over(Some(landed_as), None).await, Err(CommitOverError::Changed)));
+        #[cfg(unix)]
+        {
+            let link = dir.join("link");
+            std::fs::write(dir.join("elsewhere"), b"old").unwrap();
+            let elsewhere = exact(&dir.join("elsewhere"));
+            std::os::unix::fs::symlink(dir.join("elsewhere"), &link).unwrap();
+            assert!(matches!(write_part(&link, b"x").await.commit_over(Some(elsewhere), None).await, Err(CommitOverError::Changed)));
+            assert_eq!(std::fs::read(dir.join("elsewhere")).unwrap(), b"old");
+        }
+
+        // Nothing was there: one that appeared is kept.
+        let new = dir.join("new.txt");
+        write_part(&new, b"n").await.commit_over(None, Some(1_700_000_000)).await.unwrap();
+        assert_eq!(at(&new), 1_700_000_000);
+        let refused = write_part(&new, b"m").await.commit_over(None, None).await;
+        assert!(matches!(refused, Err(CommitOverError::Commit(CommitError::Exists))), "{refused:?}");
+        assert_eq!(std::fs::read(&new).unwrap(), b"n");
+        assert!(!names(&dir).iter().any(|n| n.ends_with(".part")), "{:?}", names(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -675,6 +939,23 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A download given up while a piece of it is on its way to the disk (a task
+    /// that is aborted): the part goes when that is done, on Windows too, where
+    /// nobody else can delete it as long as it is open.
+    #[tokio::test]
+    async fn a_part_dropped_while_it_is_written_goes_too() {
+        let dir = scratch("in-flight");
+        let data = vec![7u8; 2 * CHUNK];
+        for _ in 0..50 {
+            let mut part = write_part(&dir.join("report.pdf"), b"").await;
+            // Returns with the write still running.
+            part.file.as_mut().unwrap().write_all(&data).await.unwrap();
+            drop(part);
+        }
+        assert!(crate::ssh_test_server::eventually(|| names(&dir).is_empty()).await, "{:?}", names(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn replacing_puts_the_new_content_in_place() {
         let dir = scratch("replace");
@@ -703,7 +984,7 @@ mod tests {
         let dir = scratch("long");
         let target = dir.join("n".repeat(250));
         let part = write_part(&target, b"x").await;
-        let part_name = part.part.file_name().unwrap().to_string_lossy().into_owned();
+        let part_name = part.part.to_string_lossy().into_owned();
         assert!(part_name.starts_with("solanum-") && part_name.ends_with(".part"), "{part_name}");
         part.commit(false).await.unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"x");
@@ -720,12 +1001,176 @@ mod tests {
         std::fs::write(&target, b"SECRET=old").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         let part = write_part(&target, b"SECRET=new").await;
-        let while_writing = std::fs::metadata(&part.part).unwrap().permissions().mode() & 0o777;
+        let while_writing = std::fs::metadata(at(&part)).unwrap().permissions().mode() & 0o777;
         assert_eq!(while_writing & !0o600, 0, "the part is never wider than the file it replaces: {while_writing:o}");
         part.commit(true).await.unwrap();
         assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::read(&target).unwrap(), b"SECRET=new");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What replaces a file it was compared with has that one's mode from the start,
+    /// whatever has the name by then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_part_takes_the_mode_of_the_file_that_was_compared() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("mode-compared");
+        let target = dir.join("key");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let compared = Exact::of(&there(&target));
+        // Somebody else's, which everybody may read and write.
+        std::fs::rename(&target, dir.join("aside")).unwrap();
+        std::fs::write(&target, b"theirs").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let folder = Folder::followed(&dir).unwrap();
+        let mut part = LocalPart::create(folder, OsStr::new("key"), Some(compared)).await.unwrap();
+        part.write(b"a secret").await.unwrap();
+        assert_eq!(std::fs::metadata(at(&part)).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(matches!(part.commit_over(Some(compared), None).await, Err(CommitOverError::Changed)));
+        assert_eq!(names(&dir), ["aside", "key"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Only the file that was written is put in place, not one that took its name
+    /// since. (On Windows nobody can move it while it is open.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_part_another_file_took_the_place_of_is_not_put_there() {
+        let dir = scratch("swapped");
+        let part = write_part(&dir.join("a.txt"), b"the server's").await;
+        std::fs::rename(at(&part), dir.join("aside")).unwrap();
+        std::fs::write(at(&part), b"somebody else's").unwrap();
+        let refused = part.commit_over(None, None).await;
+        assert!(matches!(refused, Err(CommitOverError::Commit(CommitError::Io(_)))), "{refused:?}");
+        assert_eq!(names(&dir), ["aside"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The two "Save as" dialogs: what is at the picked name is replaced as a whole.
+    #[tokio::test]
+    async fn a_file_saved_as_replaces_what_has_the_name() {
+        let dir = scratch("save-as");
+        let target = dir.join("notes.txt");
+        for text in ["first", "a second and longer one", ""] {
+            save_as(&target, &mut text.as_bytes(), false).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+        }
+        assert_eq!(names(&dir), ["notes.txt"]);
+        assert!(save_as(&dir.join("none").join("notes.txt"), &mut "x".as_bytes(), false).await.is_err());
+        // Something that fails on the way leaves the old file.
+        std::fs::write(&target, b"before").unwrap();
+        assert_eq!(save_as(&target, &mut failing(), false).await.unwrap_err(), "the source fails");
+        assert_eq!((std::fs::read(&target).unwrap(), names(&dir)), (b"before".to_vec(), vec!["notes.txt".to_string()]));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            // The folder the user picked may be a link, the file's name must not
+            // lead anywhere.
+            std::fs::create_dir(dir.join("real")).unwrap();
+            symlink(dir.join("real"), dir.join("folder")).unwrap();
+            symlink(&target, dir.join("real").join("copy.solanum")).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            for _ in 0..2 {
+                save_as(&dir.join("folder").join("copy.solanum"), &mut "a profile".as_bytes(), true).await.unwrap();
+                let saved = dir.join("real").join("copy.solanum");
+                assert!(!std::fs::symlink_metadata(&saved).unwrap().is_symlink());
+                assert_eq!((std::fs::read(&saved).unwrap(), mode(&saved)), (b"a profile".to_vec(), 0o600));
+                assert_eq!((std::fs::read(&target).unwrap(), mode(&target)), (b"before".to_vec(), 0o644));
+                // An older copy that others can read.
+                std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Gives some of its bytes, and then an error.
+    fn failing() -> impl AsyncRead + Unpin {
+        struct Failing(bool);
+        impl AsyncRead for Failing {
+            fn poll_read(mut self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<io::Result<()>> {
+                if std::mem::replace(&mut self.0, true) {
+                    return std::task::Poll::Ready(Err(io::Error::other("the source fails")));
+                }
+                buf.put_slice(b"some of it");
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        Failing(false)
+    }
+
+    /// A folder that is a link by the time the part is complete: the file is put
+    /// in place in the folder it was made in, wherever that is by now, and nothing
+    /// of what the link leads to is touched, a part of the same name included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_part_stays_in_the_folder_it_was_made_in() {
+        let (base, outside) = (scratch("behind"), scratch("behind-outside"));
+        let (dir, aside) = (base.join("dir"), base.join("aside"));
+        for commit in [true, false] {
+            std::fs::create_dir(&dir).unwrap();
+            let part = write_part(&dir.join("a.txt"), b"the server's").await;
+            std::fs::rename(&dir, &aside).unwrap();
+            std::os::unix::fs::symlink(&outside, &dir).unwrap();
+            for name in [OsStr::new("a.txt"), part.part.as_os_str()] {
+                std::fs::write(outside.join(name), b"somebody else's").unwrap();
+            }
+            let there = names(&outside);
+            if commit { part.commit(true).await.unwrap() } else { drop(part) }
+            assert_eq!(names(&aside), if commit { vec!["a.txt"] } else { vec![] });
+            assert_eq!(names(&outside), there);
+            assert!(there.iter().all(|name| std::fs::read(outside.join(name)).unwrap() == b"somebody else's"));
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::remove_dir_all(&aside).unwrap();
+        }
+        for dir in [base, outside] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Another user who can write in the folder puts a link where the part is:
+    /// what the link leads to gets neither the mode of the file being replaced
+    /// (also theirs to choose) nor the server's time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_the_parts_place_passes_nothing_on() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (dir, outside) = (scratch("planted"), scratch("planted-outside"));
+        let (target, mine) = (dir.join("a"), outside.join("mine"));
+        std::fs::write(&mine, b"mine").unwrap();
+        std::fs::set_permissions(&mine, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let look = |p: &Path| std::fs::symlink_metadata(p).unwrap();
+        let state = |p: &Path| (look(p).mode(), look(p).mtime(), look(p).ctime(), look(p).ctime_nsec());
+        let before = state(&mine);
+        for way in ["overwrite", "over", "changed", "new"] {
+            let _ = std::fs::remove_file(&target);
+            std::fs::write(&target, b"wide open").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let compared = Exact::of(&there(&target));
+            let part = write_part(&target, b"the server's").await;
+            std::fs::remove_file(at(&part)).unwrap();
+            std::os::unix::fs::symlink(&mine, at(&part)).unwrap();
+            let refused = match way {
+                "overwrite" => part.commit(true).await.unwrap_err().into(),
+                "over" => part.commit_over(Some(compared), Some(1_700_000_000)).await.unwrap_err(),
+                "changed" => {
+                    std::fs::write(&target, b"changed since").unwrap();
+                    part.commit_over(Some(compared), Some(1_700_000_000)).await.unwrap_err()
+                }
+                _ => {
+                    std::fs::remove_file(&target).unwrap();
+                    part.commit_over(None, Some(1_700_000_000)).await.unwrap_err()
+                }
+            };
+            assert_eq!(matches!(refused, CommitOverError::Changed), way == "changed", "{way}: {refused:?}");
+            assert_eq!(names(&dir), if way == "new" { vec![] } else { vec!["a"] }, "{way}");
+            assert_eq!(state(&mine), before, "{way}");
+        }
+        for dir in [dir, outside] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -735,12 +1180,15 @@ mod tests {
         let outside = scratch("outside");
         let elsewhere = outside.join("precious.txt");
         std::fs::write(&elsewhere, b"keep me").unwrap();
+        std::fs::set_permissions(&elsewhere, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
         let target = dir.join("report.pdf");
         std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
         write_part(&target, b"downloaded").await.commit(true).await.unwrap();
         assert!(!std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"downloaded");
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"keep me");
+        // Anybody can make a link to a file everybody may write to.
+        assert_eq!(there(&target).mode, Some(0o644));
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
     }

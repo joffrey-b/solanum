@@ -80,10 +80,10 @@
         </activity>
 
         <!--
-            ConnectionKeeperService: runs while the window has SSH sessions
+            ConnectionKeeperService: runs while the window has sessions
             open (KeepAlive), with a notification saying so, so that Android
             does not kill the process while the user is in another app. All
-            SSH/SFTP state lives in the Rust backend inside this process. It
+            SSH, SFTP and RDP state lives in the Rust backend inside this process. It
             stops at the last session, when the Activity is destroyed (other
             than for a configuration change: Tauri then exits and ends every
             session), or when Solanum is swiped away from Recents.
@@ -97,7 +97,7 @@
             android:foregroundServiceType="dataSync|specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps the user's open SSH sessions (terminals, file transfers and port forwards) connected while the app is in the background, until the user closes them." />
+                android:value="Keeps the user's open sessions (SSH terminals, file transfers and port forwards, and remote desktops) connected while the app is in the background, until the user closes them." />
         </service>
     </application>
 </manifest>

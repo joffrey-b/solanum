@@ -1,4 +1,4 @@
-//! RDP sessions (`connection_type = 'rdp'`, schema 8; desktop only).
+//! RDP sessions (`connection_type = 'rdp'`, schema 8).
 //!
 //! A saved RDP server is connected to from Rust only: its address, login and
 //! settings come from the vault (`login_of_server`, `settings_of_server`),
@@ -25,11 +25,8 @@
 //! callback, so the unit tests run it (the clipboard's `AppClipboard`, a
 //! `WebviewWindow`, is built only by `rdp_connect`, which tests never reach).
 
-// Android has no RDP yet: the session code is left out there.
-#![cfg_attr(target_os = "android", allow(dead_code))]
-
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -51,6 +48,9 @@ const INPUT_QUEUE: usize = 256;
 /// move and a button, a key chord, a fast wheel's notches). Longer is refused
 /// before it is queued (D-019: only a script in the page would send more).
 pub(crate) const MAX_INPUT_EVENTS: usize = 512;
+/// The most text in one batch (bytes): a phone's keyboard sends a word at a
+/// time, or a dictated sentence.
+pub(crate) const MAX_TEXT_INPUT: usize = 4096;
 /// How long a stopped session gets to say goodbye before it is aborted.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 /// The user's time to answer the certificate prompt, as for SSH host keys.
@@ -60,7 +60,199 @@ pub(crate) const PROMPT_TIMEOUT: Duration = Duration::from_secs(90);
 /// RDP server.
 pub(crate) const NOT_SSH: &str = "[RDP] NOT_SSH: this server is an RDP server: it has no SSH connection, so no tunnels, monitor or jump host.";
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) const NOT_ON_ANDROID: &str = "[RDP] NOT_ON_ANDROID: RDP is not available on Android yet.";
+pub(crate) const NOT_ON_ANDROID: &str = "[RDP] NOT_ON_ANDROID: only on a computer.";
+
+// ---------------------------------------------------------------------------
+// What this device can hold
+// ---------------------------------------------------------------------------
+
+/// What a computer and a phone do differently in a session. Passed to the
+/// session rather than read from the build's target, so the tests run a
+/// phone's rules on every system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Device {
+    /// The largest desktop, a side and in all (pixels). A desktop is held
+    /// several times over: the decoded picture, the messages to the window,
+    /// the window's own copies.
+    pub max_side: u32,
+    pub max_area: u64,
+    /// The largest picture message, in bytes. Android's WebView takes each
+    /// message as one array of its small Java heap, and an array it cannot
+    /// have ends the app with every session in it.
+    pub max_message: usize,
+    /// Bytes sent to a window and not acknowledged yet, beyond which changes
+    /// wait (merged) for it to catch up.
+    pub max_unacked: u64,
+    /// The largest text taken from or offered to a server (UTF-16 bytes).
+    /// Android hands a clipboard over in one message of at most 1 MiB, shared
+    /// with whatever else the app is sending.
+    pub max_clip_text: usize,
+    /// The largest message gathered on a channel that has no limit of its own
+    /// (the clipboard's, the sound's): past it the session ends, so it leaves
+    /// room for what is refused in words, such as a very large picture. What a
+    /// server sends is compressed: little traffic can make a long message.
+    pub max_channel_message: usize,
+    /// No shared folder, files or pictures in the clipboard, or windows for
+    /// other monitors (`RdpSettings::for_device`).
+    pub phone: bool,
+}
+
+impl Device {
+    pub(crate) const COMPUTER: Device = Device {
+        max_side: MAX_SIZE,
+        max_area: MAX_SIZE as u64 * MAX_SIZE as u64,
+        max_message: usize::MAX,
+        max_unacked: MAX_UNACKED,
+        max_clip_text: crate::rdp_clipboard::MAX_TEXT_BYTES,
+        max_channel_message: 512 << 20,
+        phone: false,
+    };
+    pub(crate) const PHONE: Device = Device {
+        max_side: 4096,
+        max_area: 3840 * 2160,
+        max_message: 1 << 20,
+        max_unacked: 2 << 20,
+        max_clip_text: 512 << 10,
+        max_channel_message: 64 << 20,
+        phone: true,
+    };
+    pub(crate) const HERE: Device = if cfg!(target_os = "android") { Device::PHONE } else { Device::COMPUTER };
+
+    /// `size` made to fit this device, its shape kept.
+    fn bounded(&self, width: u32, height: u32) -> (u32, u32) {
+        let (w, h) = (width.clamp(MIN_SIZE, MAX_SIZE), height.clamp(MIN_SIZE, MAX_SIZE));
+        let side = f64::from(self.max_side) / f64::from(w.max(h));
+        let area = (self.max_area as f64 / (f64::from(w) * f64::from(h))).sqrt();
+        let shrink = side.min(area);
+        if shrink >= 1.0 {
+            return (w, h);
+        }
+        let smaller = |v: u32| ((f64::from(v) * shrink) as u32).max(MIN_SIZE);
+        (smaller(w), smaller(h))
+    }
+}
+
+/// How long a phone's window may leave pictures unacknowledged while it shows
+/// the desktop. Tauri hands the page a channel's messages strictly in order:
+/// one that got lost (a fetch the WebView gave up) freezes the channel for
+/// good. The window then connects again, on a new one.
+pub(crate) const STALLED_AFTER: Duration = Duration::from_secs(10);
+
+/// What a window is told when its channel stalled.
+const WINDOW_STALLED: &str = "[RDP] WINDOW_STALLED: this tab stopped taking pictures: connect again.";
+
+/// Whether the window sees the desktop: its page says so, and on Android the
+/// app's own state does too (Android may put the page to sleep before it could
+/// say anything).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    page: bool,
+    app: bool,
+}
+
+impl Default for Shown {
+    fn default() -> Self {
+        Shown { page: true, app: true }
+    }
+}
+
+impl Shown {
+    fn page(&mut self, shown: bool) {
+        self.page = shown;
+        // A page that runs again is one Android has brought back.
+        self.app |= shown;
+    }
+    fn both(self) -> bool {
+        self.page && self.app
+    }
+}
+
+/// What the session, its sound and its registry entry share: whether its
+/// window takes anything now.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    hidden: AtomicBool,
+    stalled: AtomicBool,
+}
+
+impl Gate {
+    pub(crate) fn stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed)
+    }
+
+    /// `sink`, to which nothing goes any more once the window stalled: what
+    /// a frozen channel gets only piles up in the page.
+    pub(crate) fn unless_stalled(self: &Arc<Self>, sink: Sink) -> Sink {
+        let gate = Arc::clone(self);
+        Arc::new(move |message| gate.stalled() || sink(message))
+    }
+
+    /// `sink` for the session's sound: none while the desktop is hidden (the
+    /// channel's lines for the log still go).
+    fn unless_hidden(self: &Arc<Self>, sink: Sink) -> Sink {
+        let gate = Arc::clone(self);
+        Arc::new(move |message| (message.starts_with(&wire::AUDIO.to_le_bytes()) && gate.hidden.load(Ordering::Relaxed)) || sink(message))
+    }
+}
+
+/// Whether a session's windows are sent anything, and what waits for them
+/// while they are not (the desktop is hidden, or its window stalled). What
+/// changes meanwhile is not collected: the whole desktop goes when it is back.
+#[derive(Debug)]
+pub(crate) struct Curtain {
+    open: bool,
+    /// The pointer's newest message, for when it is back.
+    pointer: Option<Vec<u8>>,
+    /// The desktop changed size meanwhile.
+    resized: bool,
+}
+
+/// What a change of `Curtain` asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The desktop is back: the windows get its size, if it changed, all of
+    /// its picture, and the pointer it has now.
+    Shown { resized: bool, pointer: Option<Vec<u8>> },
+    /// Nobody sees it any more.
+    Hidden,
+}
+
+impl Default for Curtain {
+    fn default() -> Self {
+        Curtain { open: true, pointer: None, resized: false }
+    }
+}
+
+impl Curtain {
+    /// The desktop is shown now, or is not: what to do if that is new.
+    fn turn(&mut self, visible: bool) -> Option<Turn> {
+        if visible == self.open {
+            return None;
+        }
+        self.open = visible;
+        Some(if visible {
+            Turn::Shown { resized: std::mem::take(&mut self.resized), pointer: self.pointer.take() }
+        } else {
+            Turn::Hidden
+        })
+    }
+
+    /// A pointer message: to send now, or kept while the desktop is hidden.
+    fn pointer(&mut self, message: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        if self.open {
+            return message;
+        }
+        self.pointer = message.or(self.pointer.take());
+        None
+    }
+
+    /// The desktop was started again (another size). True while it is hidden:
+    /// the server draws again after this, and must be told once more.
+    fn reactivated(&mut self) -> bool {
+        self.resized |= !self.open;
+        !self.open
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -235,6 +427,39 @@ impl RdpSettings {
     pub(crate) fn shares_drive(&self) -> bool {
         !self.drive.is_empty()
     }
+
+    /// These settings as this device can follow them, and what is left out,
+    /// for the user. A phone has no folder or files to share (an app sees
+    /// only its own) and one window. The saved settings stay as they are, for
+    /// the computers that share the profile.
+    pub(crate) fn for_device(mut self, device: &Device) -> (Self, Vec<&'static str>) {
+        let mut left_out = Vec::new();
+        if !device.phone {
+            return (self, left_out);
+        }
+        if self.shares_drive() {
+            left_out.push("the shared folder");
+        }
+        if self.monitors > 1 {
+            left_out.push("the other monitors");
+        }
+        // Files are on by default for every server: nothing to say about.
+        self.files = false;
+        self.drive = String::new();
+        self.drive_writable = false;
+        self.monitors = 1;
+        (self, left_out)
+    }
+
+    /// The layout the window's shortcuts use, told to a server whose saved
+    /// layout is its own: a phone has no keyboard of its own to go by, and
+    /// Ctrl+Z is a key's place, not a letter. The saved choice wins.
+    pub(crate) fn with_layout(mut self, layout: Option<u32>) -> Self {
+        if let Some(l) = layout.filter(|l| self.keyboard_layout == 0 && KEYBOARD_LAYOUTS.contains(l)) {
+            self.keyboard_layout = l;
+        }
+        self
+    }
 }
 
 /// The largest scale Windows takes (percent).
@@ -253,9 +478,10 @@ pub(crate) struct Display {
 /// fits the tab takes the tab's size (CSS pixels); with `hidpi` and a scaled
 /// screen (`screen_scale`, the window's device pixel ratio in percent) it is
 /// sized in the screen's own pixels and the server is told the scale, so text
-/// is drawn sharp at its usual size. Kept within range, the width even
-/// (Windows wants an even width for a monitor).
-pub(crate) fn display(settings: &RdpSettings, tab_width: u32, tab_height: u32, screen_scale: u32) -> Display {
+/// is drawn sharp at its usual size. Kept within range and within what this
+/// device can hold, the width even (Windows wants an even width for a
+/// monitor).
+pub(crate) fn display(settings: &RdpSettings, tab_width: u32, tab_height: u32, screen_scale: u32, device: &Device) -> Display {
     let (w, h, scale) = if settings.width != 0 {
         (settings.width, settings.height, 100)
     } else if settings.hidpi && screen_scale > 100 {
@@ -264,7 +490,8 @@ pub(crate) fn display(settings: &RdpSettings, tab_width: u32, tab_height: u32, s
     } else {
         (tab_width, tab_height, 100)
     };
-    Display { width: (w.clamp(MIN_SIZE, MAX_SIZE) & !1) as u16, height: h.clamp(MIN_SIZE, MAX_SIZE) as u16, scale }
+    let (w, h) = device.bounded(w, h);
+    Display { width: (w & !1) as u16, height: h as u16, scale }
 }
 
 /// The device scale factor that goes with a desktop scale (Windows takes 100,
@@ -278,7 +505,6 @@ pub(crate) fn device_scale(scale: u32) -> u32 {
 }
 
 /// The drawing flags and connection type a performance setting asks for.
-#[cfg(not(target_os = "android"))]
 pub(crate) fn performance_flags(p: Performance) -> (ironrdp_pdu::rdp::client_info::PerformanceFlags, ironrdp_pdu::gcc::ConnectionType) {
     use ironrdp_pdu::gcc::ConnectionType;
     use ironrdp_pdu::rdp::client_info::PerformanceFlags as F;
@@ -361,7 +587,10 @@ pub(crate) fn jump_of_server(conn: &rusqlite::Connection, id: i64) -> Result<Opt
     if !conn.query_row("SELECT EXISTS(SELECT 1 FROM servers WHERE id = ?1)", [jump], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())? {
         return Err("[RDP] NO_JUMP_HOST: the jump host of this server no longer exists. Edit the server.".into());
     }
-    crate::resolve_node_auth_for_monitor(conn, jump).map(Some).map_err(|e| format!("[RDP] JUMP_HOST: the jump host: {e}"))
+    let mut hop = crate::resolve_node_auth_for_monitor(conn, jump).map_err(|e| format!("[RDP] JUMP_HOST: the jump host: {e}"))?;
+    // It carries TLS (`AlgorithmPolicy::of_hop`).
+    hop.policy.compress = false;
+    Ok(Some(hop))
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +871,10 @@ pub(crate) mod wire {
     /// (u32), total bytes (u64), the offer's number (u32), which "Save to…"
     /// sends back. The window offers "Save to…".
     pub const FILES_OFFER: u32 = 12;
+    /// Whether the server takes characters as such (`InputEvent::Text`):
+    /// `count` 1 or 0; then the keyboard layout it was told (u32, 0 when it
+    /// was left to its own). Once a connection, before its first `DESKTOP`.
+    pub const KEYBOARD: u32 = 13;
 
     pub const LOG_INFO: u8 = 0;
     pub const LOG_SUCCESS: u8 = 1;
@@ -672,6 +905,13 @@ pub(crate) mod wire {
         v.extend_from_slice(&(scale.min(u32::from(u16::MAX)) as u16).to_le_bytes());
         v.extend_from_slice(&x.to_le_bytes());
         v.extend_from_slice(&y.to_le_bytes());
+        v
+    }
+
+    /// How the server takes typing.
+    pub fn keyboard(unicode: bool, layout: u32) -> Vec<u8> {
+        let mut v = header(KEYBOARD, u32::from(unicode), 4);
+        v.extend_from_slice(&layout.to_le_bytes());
         v
     }
 
@@ -818,9 +1058,12 @@ pub(crate) fn bounds(monitors: &[Monitor]) -> (u16, u16) {
 /// and not empty. The size comes from the server's capabilities, two `u16`
 /// nothing upstream checks: 65535 x 65535 would be a 16 GiB image, and a
 /// failed allocation aborts the whole process, every session with it (D-001).
-pub(crate) fn desktop_fits(monitors: usize, size: (u16, u16)) -> bool {
-    let most_wide = (monitors.clamp(1, usize::from(MAX_MONITORS)) as u32).saturating_mul(MAX_SIZE);
-    size.0 > 0 && size.1 > 0 && u32::from(size.0) <= most_wide && u32::from(size.1) <= MAX_SIZE
+/// A phone holds less (`Device`).
+pub(crate) fn desktop_fits(monitors: usize, size: (u16, u16), device: &Device) -> bool {
+    let monitors = monitors.clamp(1, usize::from(MAX_MONITORS));
+    let most_wide = (monitors as u32).saturating_mul(device.max_side);
+    let area = u64::from(size.0) * u64::from(size.1);
+    size.0 > 0 && size.1 > 0 && u32::from(size.0) <= most_wide && u32::from(size.1) <= device.max_side && area <= device.max_area.saturating_mul(monitors as u64)
 }
 
 impl Rect {
@@ -879,6 +1122,34 @@ impl Pending {
         } else {
             rects
         }
+    }
+
+    /// What to send in one message of at most `max` bytes of rectangles
+    /// (`take`, cut into rows where needed); the rest stays pending. A
+    /// message always holds at least one row.
+    pub(crate) fn take_up_to(&mut self, max: usize) -> Vec<Rect> {
+        let mut out = Vec::new();
+        let mut room = max;
+        let mut rects = self.take().into_iter();
+        for r in rects.by_ref() {
+            let row = usize::from(r.w) * 4;
+            let rows = room.saturating_sub(8) / row.max(1);
+            if rows >= usize::from(r.h) {
+                room -= 8 + row * usize::from(r.h);
+                out.push(r);
+                continue;
+            }
+            let now = if out.is_empty() { rows.max(1) } else { rows } as u16;
+            if now > 0 {
+                out.push(Rect { h: now, ..r });
+            }
+            if now < r.h {
+                self.0.push(Rect { y: r.y + now, h: r.h - now, ..r });
+            }
+            break;
+        }
+        self.0.extend(rects);
+        out
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -944,7 +1215,7 @@ impl PointerPace {
 // ---------------------------------------------------------------------------
 
 /// Mouse and keyboard input, as the window sends it.
-#[derive(serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Deserialize, Clone, PartialEq, Eq)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub(crate) enum InputEvent {
     /// The pointer at x, y of the desktop.
@@ -955,8 +1226,26 @@ pub(crate) enum InputEvent {
     Wheel { vertical: bool, units: i16 },
     /// A PC scancode (set 1; 0xE0xx for the extended keys).
     Key { code: u16, down: bool },
+    /// Characters, typed as they are whatever the server's layout (a phone's
+    /// keyboard). Control characters are dropped: Enter, Tab and Backspace
+    /// are keys.
+    Text { text: String },
     /// Release every key and button held (the window lost the focus).
     ReleaseAll,
+}
+
+/// Never what was typed: it may be a password.
+impl std::fmt::Debug for InputEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputEvent::Move { x, y } => write!(f, "Move({x}, {y})"),
+            InputEvent::Button { button, down } => write!(f, "Button({button}, down: {down})"),
+            InputEvent::Wheel { vertical, units } => write!(f, "Wheel(vertical: {vertical}, {units})"),
+            InputEvent::Key { down, .. } => write!(f, "Key(down: {down})"),
+            InputEvent::Text { text } => write!(f, "Text({} bytes)", text.len()),
+            InputEvent::ReleaseAll => write!(f, "ReleaseAll"),
+        }
+    }
 }
 
 /// A scancode the window may send: 0x01 to 0x7F, extended or not.
@@ -989,14 +1278,17 @@ pub(crate) enum Control {
     Attach { monitor: u8, sink: Sink },
     /// A monitor's window closed: the server is told it is gone.
     Detach { monitor: u8 },
+    /// The window shows the desktop, or no longer does (`rdp_visible`).
+    Visible(bool),
+    /// Android brought the app back, or put it in the background.
+    AppVisible(bool),
     /// The tab is (or is no longer) the one in use in the focused window,
     /// with this computer's clipboard as read just then (`rdp_clipboard`).
-    #[cfg(not(target_os = "android"))]
     Clipboard { active: bool, content: Option<crate::rdp_clipboard::LocalContent> },
     /// Save the files of offer `offer` (too many to fetch by themselves) in
     /// this folder, checked by `rdp_save_files`.
-    #[cfg(not(target_os = "android"))]
-    SaveFiles { dir: std::path::PathBuf, offer: u32 },
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    SaveFiles { dir: crate::inside::Folder, offer: u32 },
 }
 
 impl std::fmt::Debug for Control {
@@ -1007,9 +1299,9 @@ impl std::fmt::Debug for Control {
             Control::Resize { monitor, width, height, scale } => write!(f, "Resize({monitor}: {width} x {height} at {scale})"),
             Control::Attach { monitor, .. } => write!(f, "Attach({monitor})"),
             Control::Detach { monitor } => write!(f, "Detach({monitor})"),
-            #[cfg(not(target_os = "android"))]
+            Control::Visible(v) => write!(f, "Visible({v})"),
+            Control::AppVisible(v) => write!(f, "AppVisible({v})"),
             Control::Clipboard { active, .. } => write!(f, "Clipboard(active: {active})"),
-            #[cfg(not(target_os = "android"))]
             Control::SaveFiles { offer, .. } => write!(f, "SaveFiles({offer})"),
         }
     }
@@ -1023,18 +1315,23 @@ pub(crate) struct SessionInfo {
     /// Its monitors (the tab and the windows; the server's setting).
     pub monitors: u8,
     /// Its server's name, for the monitor windows' titles.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub name: String,
+    /// Whether its window takes anything now.
+    pub gate: Arc<Gate>,
 }
 
 impl Default for SessionInfo {
     fn default() -> Self {
-        SessionInfo { clipboard: false, monitors: 1, name: String::new() }
+        SessionInfo { clipboard: false, monitors: 1, name: String::new(), gate: Arc::default() }
     }
 }
 
 pub(crate) struct Entry {
     generation: u64,
     info: SessionInfo,
+    /// The newest word of the window about its clipboard (`clipboard`).
+    clipboard_turn: u64,
     control: mpsc::UnboundedSender<Control>,
     input: mpsc::Sender<Vec<InputEvent>>,
     task: tokio::task::JoinHandle<()>,
@@ -1052,6 +1349,8 @@ pub(crate) struct SessionInbox {
 pub(crate) struct RdpSessions {
     map: StdMutex<HashMap<String, Entry>>,
     generations: AtomicU64,
+    /// Android has the app in the background (read and changed under `map`).
+    app_hidden: AtomicBool,
 }
 
 impl RdpSessions {
@@ -1085,7 +1384,13 @@ impl RdpSessions {
                 session.await;
             }
         });
-        let replaced = self.map().insert(id.to_string(), Entry { generation, info, control: control_tx, input: input_tx, task });
+        let replaced = {
+            let mut map = self.map();
+            if self.app_hidden.load(Ordering::Relaxed) {
+                let _ = control_tx.send(Control::AppVisible(false));
+            }
+            map.insert(id.to_string(), Entry { generation, info, clipboard_turn: 0, control: control_tx, input: input_tx, task })
+        };
         let _ = go_tx.send(());
         if let Some(old) = replaced {
             // Two connects of the same tab at once: the later one wins.
@@ -1108,7 +1413,30 @@ impl RdpSessions {
         }
     }
 
+    /// The session's desktop is shown in its window, or no longer is.
+    /// Refused once that window stalled: it must connect again.
+    pub(crate) fn visible(&self, id: &str, visible: bool) -> Result<(), String> {
+        let map = self.map();
+        let e = map.get(id).ok_or("[RDP] NOT_CONNECTED: this session is not connected.")?;
+        if e.info.gate.stalled() {
+            return Err(WINDOW_STALLED.into());
+        }
+        let _ = e.control.send(Control::Visible(visible));
+        Ok(())
+    }
+
+    /// Android put the app in the background, or brought it back.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn app_visible(&self, visible: bool) {
+        let map = self.map();
+        self.app_hidden.store(!visible, Ordering::Relaxed);
+        for e in map.values() {
+            let _ = e.control.send(Control::AppVisible(visible));
+        }
+    }
+
     /// The session's monitors and its server's name, while it runs.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     pub(crate) fn info(&self, id: &str) -> Option<SessionInfo> {
         self.map().get(id).map(|e| e.info.clone())
     }
@@ -1136,17 +1464,20 @@ impl RdpSessions {
     }
 
     /// The session's tab is (or is no longer) the one in use in the focused
-    /// window, with the clipboard here as read just then.
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn clipboard(&self, id: &str, active: bool, content: Option<crate::rdp_clipboard::LocalContent>) {
-        if let Some(e) = self.map().get(id).filter(|e| e.info.clipboard) {
+    /// window, with the clipboard here as read just then. `turn` grows with
+    /// each of the window's words: reading the clipboard takes a moment, so
+    /// "in use" can arrive after the "no longer" that followed it, and is
+    /// then dropped. Compared and sent under the registry's lock.
+    pub(crate) fn clipboard(&self, id: &str, turn: u64, active: bool, content: Option<crate::rdp_clipboard::LocalContent>) {
+        if let Some(e) = self.map().get_mut(id).filter(|e| e.info.clipboard && turn >= e.clipboard_turn) {
+            e.clipboard_turn = turn;
             let _ = e.control.send(Control::Clipboard { active, content });
         }
     }
 
     /// Saves the files of the session's offer `offer` in `dir` (checked).
-    #[cfg(not(target_os = "android"))]
-    pub(crate) fn save_files(&self, id: &str, dir: std::path::PathBuf, offer: u32) -> Result<(), String> {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(crate) fn save_files(&self, id: &str, dir: crate::inside::Folder, offer: u32) -> Result<(), String> {
         let map = self.map();
         let e = map.get(id).ok_or("[RDP] NOT_CONNECTED: this session is not connected.")?;
         e.control.send(Control::SaveFiles { dir, offer }).map_err(|_| "[RDP] NOT_CONNECTED: this session is not connected.".to_string())
@@ -1158,8 +1489,15 @@ impl RdpSessions {
         if events.len() > MAX_INPUT_EVENTS {
             return Err(format!("[RDP] TOO_MUCH_INPUT: at most {MAX_INPUT_EVENTS} events at a time."));
         }
+        let text: usize = events.iter().map(|e| if let InputEvent::Text { text } = e { text.len() } else { 0 }).sum();
+        if text > MAX_TEXT_INPUT {
+            return Err(format!("[RDP] TOO_MUCH_INPUT: at most {MAX_TEXT_INPUT} bytes of text at a time."));
+        }
         let map = self.map();
         let e = map.get(id).ok_or("[RDP] NOT_CONNECTED: this session is not connected.")?;
+        if e.info.gate.stalled() {
+            return Err(WINDOW_STALLED.into());
+        }
         e.input.try_send(events).map_err(|e| match e {
             mpsc::error::TrySendError::Full(_) => "[RDP] BUSY: the server is not taking input right now.".to_string(),
             mpsc::error::TrySendError::Closed(_) => "[RDP] NOT_CONNECTED: this session is not connected.".to_string(),
@@ -1222,13 +1560,11 @@ async fn stop_entry(e: Entry) {
 }
 
 // ---------------------------------------------------------------------------
-// A session (desktop)
+// A session
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_os = "android"))]
 pub(crate) use session::{run, Session};
 
-#[cfg(not(target_os = "android"))]
 mod session {
     use super::*;
     use ironrdp_connector::{self as connector, AudioPlaybackMode, BitmapConfig, ConnectorErrorKind, ConnectorResult, Credentials, DesktopSize};
@@ -1254,6 +1590,9 @@ mod session {
     /// How long a size asked through display control has to arrive before the
     /// desktop is started again at it instead.
     const RESIZE_GRACE: Duration = Duration::from_secs(5);
+    /// What a phone is told when the server never answered another text size:
+    /// it did not take it (xrdp), or took it without a word.
+    const NO_WORD_ON_SCALE: &str = "If the text did not change its size: this server does not take it from Solanum. Turn off \"Match this screen's scale\" for it, or change the size on the server.";
 
     /// The login never reaches the network on its own: Kerberos KDC lookups
     /// and a KDC proxy would be a connection Solanum does not make. NTLM
@@ -1272,6 +1611,16 @@ mod session {
         pub settings: RdpSettings,
         /// The desktop to ask for (`display`).
         pub display: Display,
+        /// What this device can hold and take at once.
+        pub device: Device,
+        /// What the saved settings ask for and this device does not have
+        /// (`RdpSettings::for_device`): said once connected.
+        pub left_out: Vec<&'static str>,
+        /// Whether its window shows the desktop: kept across a reconnect at
+        /// another size.
+        pub shown: Shown,
+        /// Shared with the registry's entry and the sound.
+        pub gate: Arc<Gate>,
         pub db: Db,
         pub fp_txs: FpTxs,
         pub epoch: crate::ssh_manager::ProfileEpoch,
@@ -1459,6 +1808,12 @@ mod session {
             pointer_software_rendering: false,
             multitransport_flags: None,
         })
+    }
+
+    /// Bounds what a server sends on every static channel that has no smaller
+    /// limit of its own, the ones added later included.
+    fn bound_channels(channels: &mut ironrdp_svc::StaticChannelSet, device: &Device) {
+        channels.set_max_message_size(device.max_channel_message);
     }
 
     /// The largest message the server may send on the static channel that
@@ -1693,7 +2048,9 @@ mod session {
         let ka = TcpKeepalive::new().with_time(Duration::from_secs(15)).with_interval(Duration::from_secs(5)).with_retries(3);
         let socket = SockRef::from(stream);
         let _ = socket.set_tcp_keepalive(&ka);
-        #[cfg(target_os = "linux")]
+        // Android is Linux here, but not `target_os = "linux"`: a phone that
+        // changed network must not wait those 15 minutes either.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let _ = socket.set_tcp_user_timeout(Some(Duration::from_secs(30)));
     }
 
@@ -1820,6 +2177,63 @@ mod session {
         }
     }
 
+    /// What asks the server for one session: the settings (`config`) and the
+    /// channels they need, all of them bounded (`bound_channels`). With it,
+    /// what the clipboard's channel says, when it is shared, and whether a
+    /// folder is.
+    fn connector_of(
+        s: &Session,
+        password: &str,
+        client_addr: std::net::SocketAddr,
+        clip: &mut Clip,
+    ) -> Result<(connector::ClientConnector, Option<mpsc::UnboundedReceiver<ClipEvent>>, bool), Ended> {
+        // The display control channel lets a desktop that fits the tab follow
+        // it (Windows 8.1 and Server 2012 R2 on, recent xrdp).
+        let mut channels = drdynvc()
+            .with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new())));
+        // Windows 8 and later send sound over this dynamic channel when the
+        // client offers it, and over the static one below only otherwise.
+        // (Its lossy twin needs a UDP transport and carries AAC: left out.)
+        let sound_sink = s.gate.unless_hidden(Arc::clone(&s.sink));
+        if s.settings.sound {
+            channels = channels.with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(SoundOut::playing(Arc::clone(&sound_sink)))));
+        }
+        let mut conn = connector::ClientConnector::new(config(&s.login, password, &s.settings, s.display, &s.extra)?, client_addr).with_static_channel(channels);
+        // Sound (Windows also wants this channel for a shared folder).
+        if s.settings.sound {
+            conn = conn.with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(SoundOut::playing(sound_sink))));
+        } else if s.settings.shares_drive() {
+            conn = conn.with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(SoundOut::silent())));
+        }
+        // The shared folder, read-only unless the server may write; without
+        // one, sound still needs the channel (with no device in it).
+        let shares_drive = match &s.drive {
+            #[cfg(not(target_os = "android"))]
+            Some(root) => {
+                conn = conn.with_static_channel(crate::rdp_drive::channel(root, s.settings.drive_writable, Arc::clone(&s.sink)).map_err(|e| Ended::new(EndKind::Failed, e))?);
+                true
+            }
+            _ => {
+                if s.settings.sound {
+                    conn = conn.with_static_channel(crate::rdp_drive::no_device());
+                }
+                false
+            }
+        };
+        // The clipboard channel, only for a server that shares it.
+        let mut clip_events = None;
+        if s.settings.clipboard && s.clipboard.is_some() {
+            let (tx, rx) = mpsc::unbounded_channel();
+            conn = conn.with_static_channel(CliprdrClient::new(Box::new(Bridge::new(tx, s.settings.files))));
+            clip_events = Some(rx);
+            clip.connected();
+            clip.set_files(s.settings.files);
+            clip.set_limits(!s.device.phone, s.device.max_clip_text);
+        }
+        bound_channels(&mut conn.static_channels, &s.device);
+        Ok((conn, clip_events, shares_drive))
+    }
+
     async fn connect_once(s: &mut Session, clip: &mut Clip) -> Result<Next, Ended> {
         let sink = Arc::clone(&s.sink);
         let log = |level: u8, text: &str| sink(wire::text(wire::LOG, level, text));
@@ -1836,46 +2250,7 @@ mod session {
         log(wire::LOG_INFO, &format!("Connecting to {}:{port}…", crate::open_guard::visible_text(&host)));
         let (stream, client_addr) = transport(s, &host, port).await?;
         let mut framed = ironrdp_tokio::TokioFramed::new(stream);
-        // The display control channel lets a desktop that fits the tab follow
-        // it (Windows 8.1 and Server 2012 R2 on, recent xrdp).
-        let mut channels = drdynvc()
-            .with_dynamic_channel(ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new())));
-        // Windows 8 and later send sound over this dynamic channel when the
-        // client offers it, and over the static one below only otherwise.
-        // (Its lossy twin needs a UDP transport and carries AAC: left out.)
-        if s.settings.sound {
-            channels = channels.with_dynamic_channel(ironrdp_rdpsnd::client::RdpsndDvc::new(Box::new(SoundOut::playing(Arc::clone(&s.sink)))));
-        }
-        let mut conn = connector::ClientConnector::new(config(&s.login, &password, &s.settings, s.display, &s.extra)?, client_addr).with_static_channel(channels);
-        // Sound (Windows also wants this channel for a shared folder).
-        if s.settings.sound {
-            conn = conn.with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(SoundOut::playing(Arc::clone(&s.sink)))));
-        } else if s.settings.shares_drive() {
-            conn = conn.with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(SoundOut::silent())));
-        }
-        // The shared folder, read-only unless the server may write; without
-        // one, sound still needs the channel (with no device in it).
-        let shares_drive = match &s.drive {
-            Some(root) => {
-                conn = conn.with_static_channel(crate::rdp_drive::channel(root, s.settings.drive_writable, Arc::clone(&s.sink)).map_err(|e| Ended::new(EndKind::Failed, e))?);
-                true
-            }
-            None => {
-                if s.settings.sound {
-                    conn = conn.with_static_channel(crate::rdp_drive::no_device());
-                }
-                false
-            }
-        };
-        // The clipboard channel, only for a server that shares it.
-        let mut clip_events = None;
-        if s.settings.clipboard && s.clipboard.is_some() {
-            let (tx, rx) = mpsc::unbounded_channel();
-            conn = conn.with_static_channel(CliprdrClient::new(Box::new(Bridge::new(tx, s.settings.files))));
-            clip_events = Some(rx);
-            clip.connected();
-            clip.set_files(s.settings.files);
-        }
+        let (mut conn, clip_events, shares_drive) = connector_of(s, &password, client_addr, clip)?;
         let should_upgrade = within(HANDSHAKE_TIMEOUT, "the security negotiation", ironrdp_tokio::connect_begin(&mut framed, &mut conn))
             .await?
             .map_err(|e| negotiation_error(e, s.settings.nla))?;
@@ -1966,10 +2341,17 @@ mod session {
             return Err(Ended::new(EndKind::Closed, "The profile was locked."));
         }
         log(wire::LOG_SUCCESS, "Connected.");
+        // Said over the desktop, once: the log is gone when it shows.
+        let left_out = std::mem::take(&mut s.left_out);
+        if !left_out.is_empty() {
+            notice(s, wire::LOG_INFO, &format!("Not on a phone: {}.", left_out.join(" and ")));
+        }
         active(s, framed, result, clip, clip_events, shares_drive).await
     }
 
-    fn operations(events: Vec<InputEvent>, size: (u16, u16)) -> (bool, Vec<Operation>) {
+    /// `unicode`: the server takes characters as such (others get none: they
+    /// would type something else, or nothing).
+    fn operations(events: Vec<InputEvent>, size: (u16, u16), unicode: bool) -> (bool, Vec<Operation>) {
         let mut release_all = false;
         let mut ops = Vec::with_capacity(events.len());
         for e in events {
@@ -1994,6 +2376,13 @@ mod session {
                     ops.push(if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) });
                 }
                 InputEvent::Key { .. } => {}
+                // Pressed and released at once: nothing is ever held.
+                InputEvent::Text { text } if unicode => {
+                    for c in text.chars().filter(|c| !c.is_control()) {
+                        ops.extend([Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]);
+                    }
+                }
+                InputEvent::Text { .. } => {}
                 InputEvent::ReleaseAll => release_all = true,
             }
         }
@@ -2082,6 +2471,14 @@ mod session {
 
     /// What the clipboard channel reported.
     fn clip_event(s: &Session, stage: &mut ActiveStage, clip: &mut Clip, transfers: &mut Transfers, event: ClipEvent) -> Vec<ActiveStageOutput> {
+        let outputs = clip_step(s, stage, clip, transfers, event);
+        if let Some(text) = clip.take_notice() {
+            notice(s, wire::LOG_INFO, &text);
+        }
+        outputs
+    }
+
+    fn clip_step(s: &Session, stage: &mut ActiveStage, clip: &mut Clip, transfers: &mut Transfers, event: ClipEvent) -> Vec<ActiveStageOutput> {
         match event {
             ClipEvent::Announce => {
                 clip.on_start();
@@ -2099,9 +2496,7 @@ mod session {
                 transfers.offered = None;
                 if matches!(transfers.incoming, Some((_, Destination::Clipboard))) {
                     if let Some((incoming, _)) = transfers.incoming.take() {
-                        let dest = incoming.dest().to_path_buf();
-                        drop(incoming);
-                        heavy(|| std::fs::remove_dir_all(dest)).ok();
+                        heavy(|| incoming.remove()).ok();
                     }
                 }
                 let fetch = clip.on_remote_copy(&formats, file_list);
@@ -2196,7 +2591,7 @@ mod session {
         transfers: &mut Transfers,
         files: Vec<ironrdp_cliprdr::pdu::FileDescriptor>,
         data_id: Option<u32>,
-        folder: Option<std::path::PathBuf>,
+        folder: Option<crate::inside::Folder>,
     ) -> Vec<ActiveStageOutput> {
         use crate::rdp_files::{plan, Incoming, AUTO_FETCH_BYTES, MAX_ENTRIES};
         if transfers.incoming.is_some() {
@@ -2205,29 +2600,42 @@ mod session {
         }
         transfers.copies = transfers.copies.wrapping_add(1);
         let (dir, destination) = match folder {
-            Some(dir) => (dir.clone(), Destination::Folder(dir)),
+            Some(dir) => {
+                let shown = dir.path().to_path_buf();
+                (dir, Destination::Folder(shown))
+            }
             None => {
                 let Some(root) = &s.files_dir else { return Vec::new() };
                 // One copy at a time: the files of the last one go.
                 heavy(|| std::fs::remove_dir_all(root)).ok();
                 let dir = root.join(transfers.copies.to_string());
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    notice(s, wire::LOG_WARN, &format!("Files copied on the server could not be fetched ({e})."));
-                    return Vec::new();
+                match std::fs::create_dir_all(&dir).and_then(|()| crate::inside::Folder::followed(&dir)) {
+                    Ok(dir) => (dir, Destination::Clipboard),
+                    Err(e) => {
+                        notice(s, wire::LOG_WARN, &format!("Files copied on the server could not be fetched ({e})."));
+                        return Vec::new();
+                    }
                 }
-                (dir, Destination::Clipboard)
             }
         };
-        let plan = plan(&files, &dir);
+        // The clipboard's files go where the user pastes them, a chosen folder's
+        // are there: only the latter could be what runs at the next login.
+        let plan = match &destination {
+            Destination::Clipboard => plan(&files, &dir, |_| true),
+            Destination::Folder(chosen) => heavy(|| {
+                let rules = crate::local_path::Rules::here();
+                plan(&files, &dir, |way| crate::local_path::may_land(chosen, way, &rules))
+            }),
+        };
         if matches!(destination, Destination::Clipboard) && (plan.total > AUTO_FETCH_BYTES || files.len() > MAX_ENTRIES) {
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_dir_all(dir.path());
             transfers.offers = transfers.offers.wrapping_add(1);
             (s.sink)(wire::files_offer(plan.files, plan.total, transfers.offers));
             transfers.offered = Some(Offer { files, data_id, id: transfers.offers });
             return Vec::new();
         }
         if plan.skipped > 0 {
-            notice(s, wire::LOG_WARN, &format!("{} of the items copied on the server have names this computer cannot take, or no size: left out.", plan.skipped));
+            notice(s, wire::LOG_WARN, &format!("{} of the items copied on the server have names this computer cannot take, or not in that folder, or no size: left out.", plan.skipped));
         }
         let mut incoming = Incoming::new(dir, plan, data_id, transfers.copies.wrapping_mul(1 << 20));
         let step = heavy(|| incoming.start());
@@ -2294,8 +2702,10 @@ mod session {
         let (mut reader, mut writer) = ironrdp_tokio::split_tokio_framed(framed);
         let monitors = 1 + s.extra.len();
         let mut size = (result.desktop_size.width, result.desktop_size.height);
-        let mut image = desktop_image(monitors, size)?;
+        let mut image = desktop_image(monitors, size, &s.device)?;
         let activation = result.activation_factory;
+        let unicode = result.input_flags.contains(ironrdp_pdu::rdp::capability_sets::InputFlags::UNICODE);
+        let can_pause = result.suppress_output_support;
         let mut stage: ActiveStage = ActiveStageBuilder {
             static_channels: result.static_channels,
             user_channel_id: result.user_channel_id,
@@ -2322,6 +2732,7 @@ mod session {
         // monitor sits in the desktop.
         let mut primary = monitor_size(s.display.width, s.display.height);
         let mut rects = placed(size, primary, &s.extra);
+        (s.sink)(wire::keyboard(unicode, s.settings.keyboard_layout));
         if !show_desktop(&mut outs, &rects, 0, scale) {
             return Ok(Next::Ended(Ended::new(EndKind::Closed, "The window closed.")));
         }
@@ -2351,8 +2762,41 @@ mod session {
         let mut pointer = PointerPace::default();
         let mut pointer_tick = tokio::time::interval(Duration::from_millis(50));
         pointer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Nothing goes to the windows while the desktop is hidden, nor once
+        // the tab stalled.
+        let mut curtain = Curtain::default();
+        // Said once: the server may not take a phone's text size.
+        let mut told_of_scale = false;
 
         loop {
+            if let Some(turn) = curtain.turn(s.shown.both() && !s.gate.stalled()) {
+                s.gate.hidden.store(!curtain.open, Ordering::Relaxed);
+                match turn {
+                    Turn::Shown { resized, pointer: unseen } => {
+                        for m in 0..outs.len() {
+                            if resized {
+                                show_desktop(&mut outs, &rects, m, scale);
+                            }
+                            refresh(&mut outs[m], rects[m], size);
+                            outs[m].moved = tokio::time::Instant::now();
+                        }
+                        if let Some(p) = unseen.and_then(|p| pointer.offer(std::time::Instant::now(), p)) {
+                            to_all(&outs, p);
+                        }
+                    }
+                    Turn::Hidden => {
+                        for out in &mut outs {
+                            out.pending.clear();
+                        }
+                    }
+                }
+                for f in turn_frames(&mut stage, &mut image, &mut keys, can_pause, curtain.open.then_some(size))? {
+                    send(&mut writer, &f).await?;
+                }
+            }
+            let showing = curtain.open;
+            // A phone's window with pictures it has not taken: watched.
+            let awaited = s.device.phone && showing && outs.iter().any(|o| o.unacked > 0);
             let outputs = tokio::select! {
                 frame = reader.read_pdu() => {
                     let (action, payload) = frame.map_err(read_error)?;
@@ -2364,6 +2808,7 @@ mod session {
                     Some(Control::Ack { monitor, bytes }) => {
                         if let Some(out) = outs.get_mut(usize::from(monitor)) {
                             out.unacked = out.unacked.saturating_sub(bytes);
+                            out.moved = tokio::time::Instant::now();
                         }
                         Vec::new()
                     }
@@ -2371,7 +2816,7 @@ mod session {
                         if fits {
                             // Compared with what the server will have once
                             // the layout on its way is applied.
-                            let t = display(&s.settings, width, height, screen);
+                            let t = display(&s.settings, width, height, screen, &s.device);
                             let ahead = match &asked {
                                 Some(a) => (monitor_size(a.display.width, a.display.height), a.display.scale),
                                 None => (rects[0].map_or(size, |m| (m.width, m.height)), scale),
@@ -2385,7 +2830,7 @@ mod session {
                         // Another monitor follows its window when the desktop
                         // fits the tab; otherwise it has the tab's fixed size.
                         if let Some(e) = s.extra.get_mut(usize::from(monitor) - 1).filter(|_| fits) {
-                            let t = display(&s.settings, width, height, screen);
+                            let t = display(&s.settings, width, height, screen, &s.device);
                             let new = monitor_size(t.width, t.height);
                             if e.size != new {
                                 e.size = new;
@@ -2421,6 +2866,14 @@ mod session {
                         }
                         Vec::new()
                     }
+                    Some(Control::Visible(v)) => {
+                        s.shown.page(v);
+                        Vec::new()
+                    }
+                    Some(Control::AppVisible(v)) => {
+                        s.shown.app = v;
+                        Vec::new()
+                    }
                     Some(Control::Clipboard { active, content }) => {
                         if clip_events.is_some() {
                             // Files copied here are walked (folders' content).
@@ -2444,11 +2897,11 @@ mod session {
                         return Ok(Next::Ended(Ended::new(EndKind::Closed, "Disconnected.")));
                     }
                 },
-                _ = tick.tick(), if wanted || asked.is_some() => Vec::new(),
+                _ = tick.tick(), if wanted || asked.is_some() || awaited => Vec::new(),
                 Some(event) = next_clip_event(&mut clip_events) => clip_event(s, &mut stage, clip, &mut transfers, event),
                 _ = clip_tick.tick(), if clip_events.is_some() => clip_frames(&s.sink, &mut stage, |c| c.drive_timeouts()),
                 _ = drive_tick.tick(), if shares_drive => drive_frames(&s.sink, &mut stage),
-                _ = pointer_tick.tick(), if pointer.holds() => {
+                _ = pointer_tick.tick(), if showing && pointer.holds() => {
                     if let Some(m) = pointer.take(std::time::Instant::now()) {
                         to_all(&outs, m);
                     }
@@ -2456,7 +2909,7 @@ mod session {
                 }
                 input = s.inbox.input.recv() => match input {
                     Some(events) => {
-                        let (release_all, ops) = operations(events, size);
+                        let (release_all, ops) = operations(events, size, unicode);
                         let mut fast = keys.apply(ops);
                         if release_all {
                             fast.extend(keys.release_all());
@@ -2466,7 +2919,7 @@ mod session {
                         } else {
                             stage
                                 .process_fastpath_input(&mut image, &fast)
-                                .map_err(|e| Ended::new(EndKind::Failed, format!("Input could not be sent ({e}).")))?
+                                .map_err(input_error)?
                         }
                     }
                     None => return Ok(Next::Ended(Ended::new(EndKind::Closed, "Disconnected."))),
@@ -2475,6 +2928,7 @@ mod session {
             for out in outputs {
                 match out {
                     ActiveStageOutput::ResponseFrame(f) => send(&mut writer, &f).await?,
+                    ActiveStageOutput::GraphicsUpdate(_) if !showing => {}
                     ActiveStageOutput::GraphicsUpdate(r) => {
                         if let Some(r) = Rect::from_inclusive(r.left, r.top, r.right, r.bottom, size.0, size.1) {
                             for (out, mon) in outs.iter_mut().zip(&rects) {
@@ -2493,7 +2947,7 @@ mod session {
                             ActiveStageOutput::PointerBitmap(p) => wire::pointer(p.width, p.height, p.hotspot_x, p.hotspot_y, &p.bitmap_data),
                             _ => None,
                         };
-                        if let Some(m) = message.and_then(|m| pointer.offer(std::time::Instant::now(), m)) {
+                        if let Some(m) = curtain.pointer(message).and_then(|m| pointer.offer(std::time::Instant::now(), m)) {
                             to_all(&outs, m);
                         }
                     }
@@ -2509,22 +2963,25 @@ mod session {
                         size = reactivate(&mut reader, &mut writer, &mut stage, &activation).await?;
                         // The old picture goes before the new one is made.
                         drop(std::mem::replace(&mut image, DecodedImage::new(PixelFormat::RgbA32, 1, 1)));
-                        image = desktop_image(monitors, size)?;
+                        image = desktop_image(monitors, size, &s.device)?;
                         rects = after_reactivation(size, expected, primary, &s.extra);
                         for m in 0..outs.len() {
                             outs[m].pending.clear();
-                            show_desktop(&mut outs, &rects, m, scale);
+                            if showing {
+                                show_desktop(&mut outs, &rects, m, scale);
+                            }
+                        }
+                        // The server draws again after this, hidden or not.
+                        if curtain.reactivated() {
+                            for f in turn_frames(&mut stage, &mut image, &mut keys, can_pause, None)? {
+                                send(&mut writer, &f).await?;
+                            }
                         }
                     }
                     _ => {}
                 }
             }
-            if let Some(a) = &asked {
-                if a.when.elapsed() >= RESIZE_GRACE {
-                    say_goodbye(goodbye(&stage), &mut writer).await;
-                    return Ok(Next::ReconnectAt(target));
-                }
-            }
+            let mut start_again = asked.as_ref().is_some_and(|a| a.when.elapsed() >= RESIZE_GRACE);
             // The next layout once none is on its way; windows that went
             // back to what the server has ask nothing.
             let layout = (wanted && asked.is_none()).then(|| wanted_layout(target, &s.extra));
@@ -2551,28 +3008,51 @@ mod session {
                             asked = Some(Asked { display: target, layout: several.then_some(layout), when: tokio::time::Instant::now() });
                         }
                     }
-                    // No display control (yet): past the grace, start the
-                    // desktop again at that size, as Windows' client does.
-                    _ if started.elapsed() >= DISPLAY_CONTROL_GRACE => {
-                        say_goodbye(goodbye(&stage), &mut writer).await;
-                        return Ok(Next::ReconnectAt(target));
-                    }
-                    _ => {}
+                    // No display control (yet).
+                    _ => start_again |= started.elapsed() >= DISPLAY_CONTROL_GRACE,
                 }
             }
-            for (m, out) in outs.iter_mut().enumerate() {
-                let (Some(sink), Some(mon)) = (out.sink.clone(), rects[m]) else { continue };
-                if out.pending.is_empty() || out.unacked >= MAX_UNACKED {
-                    continue;
+            if start_again {
+                // A new size takes a new desktop, as with Windows' client; for
+                // another scale alone it would come back as it is.
+                if !only_its_scale(&s.device, target, size) {
+                    say_goodbye(goodbye(&stage), &mut writer).await;
+                    return Ok(Next::ReconnectAt(target));
                 }
-                let message = wire::rects(image.data(), image.stride(), &out.pending.take(), (mon.x, mon.y));
-                out.unacked += message.len() as u64;
-                if !sink(message) {
-                    if m == 0 {
-                        return Ok(Next::Ended(Ended::new(EndKind::Closed, "The window closed.")));
+                // Nothing says whether the server took the scale, so it counts
+                // as taken: another one is asked for like the first, and an
+                // answer that comes late finds everything in place.
+                let before = scale;
+                match asked.take() {
+                    Some(a) => scale = a.display.scale,
+                    None => (scale, wanted) = (target.scale, false),
+                }
+                if target.scale != before && !std::mem::replace(&mut told_of_scale, true) {
+                    notice(s, wire::LOG_WARN, NO_WORD_ON_SCALE);
+                }
+            }
+            // A window that takes nothing any more: its page connects again
+            // when it is told (`WINDOW_STALLED`).
+            if awaited && outs.iter().any(|o| o.unacked > 0 && o.moved.elapsed() >= STALLED_AFTER) {
+                s.gate.stalled.store(true, Ordering::Relaxed);
+                continue;
+            }
+            for (m, out) in outs.iter_mut().enumerate() {
+                let (Some(sink), Some(mon)) = (out.sink.clone().filter(|_| showing), rects[m]) else { continue };
+                while !out.pending.is_empty() && out.unacked < s.device.max_unacked {
+                    let message = wire::rects(image.data(), image.stride(), &out.pending.take_up_to(s.device.max_message), (mon.x, mon.y));
+                    if out.unacked == 0 {
+                        out.moved = tokio::time::Instant::now();
                     }
-                    *out = Out::default();
-                    s.windows[m - 1] = None;
+                    out.unacked += message.len() as u64;
+                    if !sink(message) {
+                        if m == 0 {
+                            return Ok(Next::Ended(Ended::new(EndKind::Closed, "The window closed.")));
+                        }
+                        *out = Out::default();
+                        s.windows[m - 1] = None;
+                        break;
+                    }
                 }
             }
         }
@@ -2583,11 +3063,11 @@ mod session {
     /// Solanum could have asked for (`desktop_fits`), or more memory than
     /// this computer can give now. A failed allocation aborts the process
     /// with every session in it, so it is tried first.
-    fn desktop_image(monitors: usize, size: (u16, u16)) -> Result<DecodedImage, Ended> {
-        if !desktop_fits(monitors, size) {
+    fn desktop_image(monitors: usize, size: (u16, u16), device: &Device) -> Result<DecodedImage, Ended> {
+        if !desktop_fits(monitors, size, device) {
             return Err(Ended::new(
                 EndKind::Failed,
-                format!("The server answered with a desktop of {} x {} pixels, larger than Solanum asked for: the session was ended.", size.0, size.1),
+                format!("The server answered with a desktop of {} x {} pixels, larger than Solanum can take here: the session was ended.", size.0, size.1),
             ));
         }
         let bytes = usize::from(size.0) * usize::from(size.1) * 4;
@@ -2597,12 +3077,52 @@ mod session {
         Ok(DecodedImage::new(PixelFormat::RgbA32, size.0, size.1))
     }
 
+    /// What the server is told when its desktop is hidden (None) or shown
+    /// again at this size. Hidden, what is held is released (nobody is there
+    /// to let go of it), and a server that can stops drawing; shown, it draws
+    /// the whole desktop.
+    fn turn_frames(stage: &mut ActiveStage, image: &mut DecodedImage, keys: &mut Database, can_pause: bool, shown: Option<(u16, u16)>) -> Result<Vec<Vec<u8>>, Ended> {
+        let mut frames = Vec::new();
+        if shown.is_none() {
+            let held = keys.release_all();
+            if !held.is_empty() {
+                // (The picture is not touched: Solanum draws no pointer into it.)
+                let outputs = stage.process_fastpath_input(image, &held).map_err(input_error)?;
+                frames.extend(outputs.into_iter().filter_map(|o| if let ActiveStageOutput::ResponseFrame(f) = o { Some(f) } else { None }));
+            }
+        }
+        if can_pause {
+            let told = stage.encode_suppress_output(shown);
+            frames.push(told.map_err(|e| Ended::new(EndKind::Failed, format!("The server could not be told whether to draw ({e}).")))?);
+        }
+        Ok(frames)
+    }
+
+    fn input_error(e: ironrdp_session::SessionError) -> Ended {
+        Ended::new(EndKind::Failed, format!("Input could not be sent ({e})."))
+    }
+
+    /// Whether `target` is the desktop the server has, but for its scale (a
+    /// phone's other text size; its units, rounded, make a few pixels). On a
+    /// computer another scale is another screen, and the desktop follows it.
+    fn only_its_scale(device: &Device, target: Display, size: (u16, u16)) -> bool {
+        device.phone && target.width.abs_diff(size.0) <= 8 && target.height.abs_diff(size.1) <= 8
+    }
+
     /// One monitor's window, as the loop sends to it.
-    #[derive(Default)]
     struct Out {
         sink: Option<Sink>,
         pending: Pending,
         unacked: u64,
+        /// When the window last took a picture, or got one after it had taken
+        /// them all.
+        moved: tokio::time::Instant,
+    }
+
+    impl Default for Out {
+        fn default() -> Self {
+            Out { sink: None, pending: Pending::default(), unacked: 0, moved: tokio::time::Instant::now() }
+        }
     }
 
     /// Where every monitor sits: the server's own desktop for the tab alone,
@@ -2767,6 +3287,25 @@ mod session {
             assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "and closes its connection");
         }
 
+        /// Text goes as characters, each pressed and released, control
+        /// characters left out; a server that takes none gets none.
+        #[test]
+        fn typed_text_becomes_characters_for_a_server_that_takes_them() {
+            let text = || vec![InputEvent::Text { text: "é\u{8}\n\u{1b}\u{9b}😀".into() }, InputEvent::Key { code: 0x1C, down: true }];
+            let (release, ops) = operations(text(), (800, 600), true);
+            assert!(!release);
+            let shown: Vec<String> = ops.iter().map(|o| format!("{o:?}")).collect();
+            assert_eq!(shown[..4], ["UnicodeKeyPressed('é')", "UnicodeKeyReleased('é')", "UnicodeKeyPressed('😀')", "UnicodeKeyReleased('😀')"]);
+            assert_eq!(shown.len(), 5, "and the key after them: {shown:?}");
+            assert_eq!(operations(text(), (800, 600), false).1.len(), 1, "only the key");
+
+            // What goes to the server: both halves of the emoji, down and up,
+            // and nothing left held.
+            let mut keys = Database::new();
+            assert_eq!(keys.apply(operations(vec![InputEvent::Text { text: "😀😀".into() }], (800, 600), true).1).len(), 8);
+            assert!(keys.release_all().is_empty());
+        }
+
         #[test]
         fn input_is_kept_on_the_desktop_and_bad_keys_are_dropped() {
             let (release, ops) = operations(
@@ -2781,6 +3320,7 @@ mod session {
                     InputEvent::Button { button: 9, down: true },
                 ],
                 (1280, 800),
+                true,
             );
             assert!(!release);
             assert_eq!(ops.len(), 4, "{ops:?}");
@@ -2792,7 +3332,7 @@ mod session {
                 Operation::WheelRotations(w) => assert_eq!((w.is_vertical, w.rotation_units), (false, -255)),
                 o => panic!("{o:?}"),
             }
-            assert!(operations(vec![InputEvent::ReleaseAll], (10, 10)).0);
+            assert!(operations(vec![InputEvent::ReleaseAll], (10, 10), true).0);
         }
 
         /// The negotiation asks for NLA alone unless TLS is allowed too, so
@@ -2807,6 +3347,67 @@ mod session {
             assert_eq!(strict.client_name, "solanum", "the server never learns this computer's name");
         }
 
+        /// A session's stage, without a server.
+        fn new_stage() -> ActiveStage {
+            ActiveStageBuilder {
+                static_channels: ironrdp_svc::StaticChannelSet::new(),
+                user_channel_id: 1002,
+                io_channel_id: 1003,
+                message_channel_id: None,
+                share_id: 0x103ea,
+                compression_type: None,
+                enable_server_pointer: true,
+                pointer_software_rendering: false,
+            }
+            .build()
+        }
+
+        /// A desktop that is hidden lets go of what is held on the server and
+        /// stops it drawing, where it can stop; shown again it draws all of
+        /// it, at the size it has now.
+        #[test]
+        fn a_hidden_desktop_holds_no_key_and_is_not_drawn() {
+            let (mut stage, mut image) = (new_stage(), DecodedImage::new(PixelFormat::RgbA32, 64, 64));
+            let release = |scancode: u8| ironrdp_core::encode_vec(&ironrdp_pdu::input::fast_path::FastPathInput::new(vec![ironrdp_pdu::input::fast_path::FastPathInputEvent::KeyboardEvent(ironrdp_pdu::input::fast_path::KeyboardFlags::RELEASE, scancode)]).unwrap()).unwrap();
+            let drawing = |stage: &ActiveStage, size| stage.encode_suppress_output(size).unwrap();
+            for can_pause in [true, false] {
+                let mut keys = Database::new();
+                let (_, ops) = operations(vec![InputEvent::Key { code: 0x1D, down: true }], (64, 64), true);
+                assert_eq!(keys.apply(ops).len(), 1, "Ctrl is held");
+                let hidden = turn_frames(&mut stage, &mut image, &mut keys, can_pause, None).unwrap();
+                let mut wanted = vec![release(0x1D)];
+                if can_pause {
+                    wanted.push(drawing(&stage, None));
+                }
+                assert_eq!(hidden, wanted);
+                // Started again at another size while hidden: told once more.
+                let again = turn_frames(&mut stage, &mut image, &mut keys, can_pause, None).unwrap();
+                assert_eq!(again, wanted[1..], "nothing is held any more");
+                let shown = turn_frames(&mut stage, &mut image, &mut keys, can_pause, Some((800, 600))).unwrap();
+                assert_eq!(shown, if can_pause { vec![drawing(&stage, Some((800, 600)))] } else { vec![] });
+            }
+            assert_ne!(drawing(&stage, None), drawing(&stage, Some((800, 600))));
+        }
+
+        /// A phone's other text size is the same desktop to a server that
+        /// takes no scale: nothing is gained by starting it again. A computer
+        /// starts it again, as before.
+        #[test]
+        fn only_a_phones_text_size_leaves_the_desktop_alone() {
+            let screen = |scale: u32| {
+                // rdpPhone.ts: units, rounded down, times the scale.
+                let units = |px: u32| px * 100 / scale;
+                display(&RdpSettings::default(), units(2400), units(1080), scale, &Device::PHONE)
+            };
+            for scale in [100, 125, 150, 175, 200, 225, 250, 275, 300] {
+                let d = screen(scale);
+                assert!(only_its_scale(&Device::PHONE, d, (2400, 1080)), "{d:?}");
+                assert!(!only_its_scale(&Device::COMPUTER, d, (2400, 1080)));
+            }
+            let smaller = Display { width: 2000, height: 1080, scale: 150 };
+            assert!(!only_its_scale(&Device::PHONE, smaller, (2400, 1080)));
+        }
+
         /// D-001 (review): IronRDP decodes and caches a server's pointer
         /// images, and joins a fragmented update, before Solanum sees any of
         /// it. With Solanum's patch of `ironrdp-session` (`vendor/`): a
@@ -2817,19 +3418,6 @@ mod session {
         fn what_ironrdp_decodes_for_the_server_is_bounded() {
             use ironrdp_pdu::fast_path::{EncryptionFlags, FastPathHeader, FastPathUpdatePdu, Fragmentation, UpdateCode};
             use ironrdp_pdu::pointer::{LargePointerAttribute, Point16};
-            let new_stage = || {
-                ActiveStageBuilder {
-                    static_channels: ironrdp_svc::StaticChannelSet::new(),
-                    user_channel_id: 1002,
-                    io_channel_id: 1003,
-                    message_channel_id: None,
-                    share_id: 0x103ea,
-                    compression_type: None,
-                    enable_server_pointer: true,
-                    pointer_software_rendering: false,
-                }
-                .build()
-            };
             let frame = |update_code: UpdateCode, fragmentation: Fragmentation, data: &[u8]| -> Vec<u8> {
                 let update = ironrdp_core::encode_vec(&FastPathUpdatePdu { fragmentation, update_code, compression_flags: None, compression_type: None, data }).unwrap();
                 let mut out = ironrdp_core::encode_vec(&FastPathHeader::new(EncryptionFlags::empty(), update.len())).unwrap();
@@ -3080,23 +3668,52 @@ mod session {
             assert!(format!("{long:?}").contains("past 16384 bits"), "past 16384 bits: refused before the exponentiation, by the patched check: {long:?}");
         }
 
-        /// What the server sends the static channels Solanum bounds itself:
-        /// the shared folder's (`rdp_drive::MAX_FILESYSTEM_MESSAGE`, with no
-        /// device in the channel too: `rdp_drive::no_device`, the channel
-        /// sound needs) and the dynamic channels' carrier
-        /// (`DRDYNVC_MAX_MESSAGE`). A message that declares the bound is
-        /// gathered, one that declares a byte more fails the channel before
-        /// anything is kept, and with it the session (`unreadable`: Failed).
+        /// What the server sends the channels of a real connect
+        /// (`connector_of`): the shared folder's
+        /// (`rdp_drive::MAX_FILESYSTEM_MESSAGE`, here with no device in it:
+        /// `rdp_drive::no_device`, the channel sound needs), the dynamic
+        /// channels' carrier (`DRDYNVC_MAX_MESSAGE`), and every other one, the
+        /// clipboard's and the sound's, at the device's limit
+        /// (`bound_channels`). A message that declares the bound is gathered,
+        /// one that declares a byte more fails the channel before anything is
+        /// kept, and with it the session (`unreadable`: Failed).
         #[test]
-        fn what_the_server_sends_the_device_channel_is_bounded() {
+        fn what_the_server_sends_a_channel_is_bounded() {
             use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
             use ironrdp_pdu::rdp::vc::{ChannelControlFlags, ChannelPduHeader};
-            const CHANNEL_ID: u16 = 1004;
-            fn stage_with<T: ironrdp_svc::SvcProcessor + 'static>(channel: T) -> ActiveStage {
-                let mut channels = ironrdp_svc::StaticChannelSet::new();
-                channels.insert(channel);
-                channels.attach_channel_id(std::any::TypeId::of::<T>(), CHANNEL_ID);
-                ActiveStageBuilder {
+            // The channels of a real connect, each with an id of its own.
+            fn stage_on(device: Device) -> (ActiveStage, Vec<(String, u16)>) {
+                let ssh = crate::ssh_manager::SshState::new();
+                let s = Session {
+                    login: RdpLogin { host: "h".into(), port: 3389, username: "u".into(), domain: None, password: None },
+                    settings: RdpSettings::default(),
+                    display: Display { width: 800, height: 600, scale: 100 },
+                    device,
+                    left_out: Vec::new(),
+                    shown: Shown::default(),
+                    gate: Arc::default(),
+                    db: Arc::new(StdMutex::new(None)),
+                    fp_txs: Arc::clone(&ssh.fp_txs),
+                    epoch: ssh.epoch(),
+                    sink: Arc::new(|_| true),
+                    inbox: SessionInbox { control: mpsc::unbounded_channel().1, input: mpsc::channel(1).1 },
+                    prompt_timeout: Duration::from_secs(1),
+                    clipboard: Some(Arc::new(Recorder::default())),
+                    jump: None,
+                    drive: None,
+                    files_dir: None,
+                    extra: Vec::new(),
+                    windows: Vec::new(),
+                };
+                let (conn, ..) = connector_of(&s, "p", std::net::SocketAddr::from(([127, 0, 0, 1], 1)), &mut Clip::new()).unwrap();
+                let mut channels = conn.static_channels;
+                let named: Vec<_> = channels.iter().map(|(id, c)| (id, c.channel_name().as_str().unwrap().to_string())).collect();
+                let named = named.into_iter().zip(1004..).map(|((id, name), at)| {
+                    channels.attach_channel_id(id, at);
+                    (name, at)
+                });
+                let named = named.collect();
+                let stage = ActiveStageBuilder {
                     static_channels: channels,
                     user_channel_id: 1002,
                     io_channel_id: 1003,
@@ -3105,23 +3722,32 @@ mod session {
                     compression_type: None,
                     enable_server_pointer: true,
                     pointer_software_rendering: false,
-                }
-                .build()
+                };
+                (stage.build(), named)
             }
             // The first chunk of a message that says how long it is.
-            let declaring = |length: usize| -> Vec<u8> {
+            let declaring = |channel_id: u16, length: usize| -> Vec<u8> {
                 let mut chunk = ironrdp_core::encode_vec(&ChannelPduHeader { length: u32::try_from(length).unwrap(), flags: ChannelControlFlags::FLAG_FIRST }).unwrap();
                 chunk.extend_from_slice(&[0u8; 64]);
-                ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(McsMessage::SendDataIndication(SendDataIndication { initiator_id: 1002, channel_id: CHANNEL_ID, user_data: chunk.into() }))).unwrap()
+                ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(McsMessage::SendDataIndication(SendDataIndication { initiator_id: 1002, channel_id, user_data: chunk.into() }))).unwrap()
             };
             let mut image = DecodedImage::new(PixelFormat::RgbA32, 64, 64);
-            let mut check = |name: &str, new_stage: &dyn Fn() -> ActiveStage, max: usize| {
-                assert!(new_stage().process(&mut image, ironrdp_pdu::Action::X224, &declaring(max), None).is_ok(), "{name}: at the bound, gathered");
-                let e = new_stage().process(&mut image, ironrdp_pdu::Action::X224, &declaring(max + 1), None).unwrap_err();
-                assert_eq!(unreadable(e).kind, EndKind::Failed, "{name}: past it, the session ends");
-            };
-            check("the device channel", &|| stage_with(crate::rdp_drive::no_device()), crate::rdp_drive::MAX_FILESYSTEM_MESSAGE);
-            check("the dynamic channels' carrier", &|| stage_with(drdynvc()), DRDYNVC_MAX_MESSAGE);
+            let mut names = Vec::new();
+            for device in [Device::COMPUTER, Device::PHONE] {
+                for (name, id) in stage_on(device).1 {
+                    let max = match name.as_str() {
+                        "rdpdr" => crate::rdp_drive::MAX_FILESYSTEM_MESSAGE,
+                        "drdynvc" => DRDYNVC_MAX_MESSAGE,
+                        _ => device.max_channel_message,
+                    };
+                    assert!(stage_on(device).0.process(&mut image, ironrdp_pdu::Action::X224, &declaring(id, max), None).is_ok(), "{name}: at the bound, gathered");
+                    let e = stage_on(device).0.process(&mut image, ironrdp_pdu::Action::X224, &declaring(id, max + 1), None).unwrap_err();
+                    assert_eq!(unreadable(e).kind, EndKind::Failed, "{name}: past it, the session ends");
+                    names.push(name);
+                }
+            }
+            names.sort();
+            assert_eq!(names, ["cliprdr", "cliprdr", "drdynvc", "drdynvc", "rdpdr", "rdpdr", "rdpsnd", "rdpsnd"], "every channel of a connect was tried");
         }
 
         /// The negotiation offers NLA alone (TLS and NLA when "Require NLA"
@@ -3356,6 +3982,10 @@ mod session {
                 login: RdpLogin { host: "127.0.0.1".into(), port: 9, username: "u".into(), domain: Some("D".into()), password: None },
                 settings: RdpSettings::default(),
                 display: Display { width: 800, height: 600, scale: 100 },
+                device: Device::COMPUTER,
+                left_out: Vec::new(),
+                shown: Shown::default(),
+                gate: Arc::default(),
                 db: Arc::new(StdMutex::new(None)),
                 fp_txs: Arc::clone(&ssh.fp_txs),
                 epoch: ssh.epoch(),
@@ -3424,6 +4054,9 @@ mod session {
             control: mpsc::UnboundedSender<Control>,
             input: mpsc::Sender<Vec<InputEvent>>,
             sent: Arc<StdMutex<Vec<Vec<u8>>>>,
+            gate: Arc<Gate>,
+            /// Whether the window acknowledges pictures (on at first).
+            drawing: Arc<AtomicBool>,
         }
 
         impl Driver {
@@ -3486,19 +4119,42 @@ mod session {
             F: FnOnce(Driver) -> Fut,
             Fut: std::future::Future<Output = ()>,
         {
+            live_on(Device::COMPUTER, login, settings, db, accept, pictures, clipboard, jump, drive, script).await
+        }
+
+        /// `live_driven`, on this kind of device.
+        async fn live_on<F, Fut>(
+            device: Device,
+            login: RdpLogin,
+            settings: RdpSettings,
+            db: Db,
+            accept: bool,
+            pictures: usize,
+            clipboard: Option<Arc<dyn LocalClipboard>>,
+            jump: Option<crate::monitor::NodeAuth>,
+            drive: Option<std::path::PathBuf>,
+            script: F,
+        ) -> (Ended, Vec<Vec<u8>>)
+        where
+            F: FnOnce(Driver) -> Fut,
+            Fut: std::future::Future<Output = ()>,
+        {
             let ssh = crate::ssh_manager::SshState::new();
             let monitors = settings.monitors.clamp(1, MAX_MONITORS);
             let (control_tx, control) = mpsc::unbounded_channel();
             let (input_tx, input) = mpsc::channel(8);
             let sent: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
             let (log, acks) = (Arc::clone(&sent), control_tx.clone());
-            let sink: Sink = Arc::new(move |m: Vec<u8>| {
-                if u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::RECTS {
+            let gate = Arc::new(Gate::default());
+            let drawing = Arc::new(AtomicBool::new(true));
+            let draws = Arc::clone(&drawing);
+            let sink: Sink = gate.unless_stalled(Arc::new(move |m: Vec<u8>| {
+                if draws.load(Ordering::Relaxed) && u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::RECTS {
                     let _ = acks.send(Control::Ack { monitor: 0, bytes: m.len() as u64 });
                 }
                 log.lock().unwrap().push(m);
                 true
-            });
+            }));
             let fp_txs = Arc::clone(&ssh.fp_txs);
             let answering = tokio::spawn(async move {
                 loop {
@@ -3517,6 +4173,10 @@ mod session {
                 login,
                 settings,
                 display: Display { width: 1024, height: 768, scale: 100 },
+                device,
+                left_out: Vec::new(),
+                shown: Shown::default(),
+                gate: Arc::clone(&gate),
                 db,
                 fp_txs: Arc::clone(&ssh.fp_txs),
                 epoch: ssh.epoch(),
@@ -3532,7 +4192,7 @@ mod session {
             }));
             // Kept here too: a drive that uses no input must not close the
             // channel (the session takes that as the window going away).
-            let driver = Driver { control: control_tx.clone(), input: input_tx.clone(), sent: Arc::clone(&sent) };
+            let driver = Driver { control: control_tx.clone(), input: input_tx.clone(), sent: Arc::clone(&sent), gate, drawing };
             let enough = async move {
                 loop {
                     let k = kinds_of(&driver.sent.lock().unwrap());
@@ -3567,6 +4227,13 @@ mod session {
             Arc::new(StdMutex::new(Some(conn)))
         }
 
+        /// Says that a test checked nothing, or not all. Not `eprintln!`, which is shown for tests that
+        /// fail alone: such a test reads "ok" like any other.
+        fn skipped(why: &str) {
+            use std::io::Write;
+            writeln!(std::io::stderr(), "\nskipped: {why}").unwrap();
+        }
+
         fn xrdp_login(password: &str) -> Option<RdpLogin> {
             let port: u16 = std::env::var("SOLANUM_XRDP_PORT").ok()?.parse().ok()?;
             Some(RdpLogin { host: "127.0.0.1".into(), port, username: "rdptest".into(), domain: None, password: Some(password.into()) })
@@ -3578,7 +4245,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_tls_without_nla() {
-            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
             let db = new_vault();
             let (ended, sent) = live(login, RdpSettings { nla: false, ..RdpSettings::default() }, Arc::clone(&db), true, 3).await;
             let k = kinds_of(&sent);
@@ -3595,8 +4262,8 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_takes_the_keyboard_layout() {
-            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
-            let Ok(container) = std::env::var("SOLANUM_XRDP_CONTAINER") else { return eprintln!("SOLANUM_XRDP_CONTAINER not set: skipped") };
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
+            let Ok(container) = std::env::var("SOLANUM_XRDP_CONTAINER") else { return skipped("SOLANUM_XRDP_CONTAINER not set") };
             let chosen = |container: &str| {
                 let out = std::process::Command::new("docker")
                     .args(["exec", container, "sh", "-c", "grep -a 'xrdp_load_keyboard_layout: model' /var/log/xrdp.log | tail -n 1"])
@@ -3616,7 +4283,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_is_refused_while_nla_is_required() {
-            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
             let (ended, sent) = live(login, RdpSettings::default(), new_vault(), true, 1).await;
             assert_eq!(ended.kind, EndKind::Failed, "{ended:?}");
             assert!(ended.text.contains("does not offer NLA") && ended.text.contains("Require NLA"), "{}", ended.text);
@@ -3637,7 +4304,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_follows_the_tab() {
-            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
             let (ended, sent) = live_resized(login, RdpSettings { nla: false, ..RdpSettings::default() }, new_vault(), true, 2, Some((1280, 720))).await;
             assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
             assert_eq!(desktops(&sent).first(), Some(&(1024, 768)));
@@ -3647,7 +4314,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: needs SOLANUM_RDP_HOST/PORT/USER/PASSWORD (a test Windows server)"]
         async fn live_rdp_windows_follows_the_tab() {
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let (ended, sent) = live_resized(login, RdpSettings::default(), new_vault(), true, 2, Some((1401, 801))).await;
             assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
             let sizes = desktops(&sent);
@@ -3661,7 +4328,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: needs SOLANUM_RDP_HOST/PORT/USER/PASSWORD (a test Windows server)"]
         async fn live_rdp_windows_with_nla() {
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let db = new_vault();
             let (ended, sent) = live(login, RdpSettings::default(), Arc::clone(&db), true, 3).await;
             let k = kinds_of(&sent);
@@ -3700,7 +4367,7 @@ mod session {
                 proxy_type: "none".into(),
                 proxy_host: None,
                 proxy_port: None,
-                policy: crate::ssh_connect::AlgorithmPolicy { legacy: false, known_key_types: if trusted { vec!["ssh-ed25519".into()] } else { Vec::new() } },
+                policy: crate::ssh_connect::AlgorithmPolicy::of_hop(false, if trusted { vec!["ssh-ed25519".into()] } else { Vec::new() }),
                 jump: None,
             })
         }
@@ -3713,7 +4380,7 @@ mod session {
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_through_a_jump_host() {
             let db = new_vault();
-            let Some(hop) = xrdp_jump_host(&db, true) else { return eprintln!("SOLANUM_XRDP_SSH_* not set: skipped") };
+            let Some(hop) = xrdp_jump_host(&db, true) else { return skipped("SOLANUM_XRDP_SSH_* not set") };
             let behind = || RdpLogin { host: "127.0.0.1".into(), port: 3389, username: "rdptest".into(), domain: None, password: Some("solanum-rdp-test".into()) };
             let settings = RdpSettings { nla: false, ..RdpSettings::default() };
             // The jump host's sshd log, to see it get a goodbye (A-018).
@@ -3739,7 +4406,7 @@ mod session {
                 let cut: Vec<_> = lines.iter().filter(|l| l.contains("Connection closed by") || l.contains("Connection reset by") || l.contains("Read error")).collect();
                 assert!(cut.is_empty(), "and saw no cut: {cut:#?}");
             } else {
-                eprintln!("SOLANUM_XRDP_CONTAINER not set: the jump host's goodbye is not checked");
+                skipped("the jump host's goodbye, SOLANUM_XRDP_CONTAINER not set");
             }
             let saved: i64 = db.lock().unwrap().as_ref().unwrap().query_row("SELECT COUNT(*) FROM known_hosts WHERE key_type = 'rdp-tls' AND host = '127.0.0.1' AND port = 3389", [], |r| r.get(0)).unwrap();
             assert_eq!(saved, 1);
@@ -3758,7 +4425,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "by hand: signs the SOLANUM_RDP_* test user out"]
         async fn sign_the_windows_test_user_out() {
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let (ended, _) = live_driven(login, RdpSettings::default(), new_vault(), true, 3, None, None, None, |d: Driver| async move {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 d.keys(&[(0xE05B, true), (0x13, true), (0x13, false), (0xE05B, false)]).await;
@@ -3777,6 +4444,177 @@ mod session {
             format!("{:08x}", rand::random::<u32>())
         }
 
+        /// Has the xrdp fixture start one of its terminals ("draw", "type").
+        async fn start_there(d: &Driver, rec: &Recorder, what: &str) {
+            let n = nonce();
+            let _ = d.control.send(Control::Clipboard { active: true, content: Some(LocalContent::Text(format!("solanum-{what}:{n}"))) });
+            assert!(rec.wait_for(&LocalContent::Text(format!("started:{n}")), Duration::from_secs(20)).await, "the {what} terminal: {:?}", d.log());
+        }
+
+        /// The rectangles of these messages, without their pixels.
+        fn rects_of(sent: &[Vec<u8>]) -> Vec<Rect> {
+            let mut out = Vec::new();
+            for m in sent.iter().filter(|m| u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::RECTS) {
+                let count = u32::from_le_bytes(m[4..8].try_into().unwrap());
+                let mut at = wire::HEADER_LEN;
+                for _ in 0..count {
+                    let v: Vec<u16> = m[at..at + 8].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                    let r = Rect { x: v[0], y: v[1], w: v[2], h: v[3] };
+                    at += 8 + r.area() as usize * 4;
+                    out.push(r);
+                }
+                assert_eq!(at, m.len(), "the rectangles are the whole message");
+            }
+            out
+        }
+
+        /// A phone's hidden desktop: nothing more is sent, not even kept (the
+        /// fixture's terminal goes on printing); back, the whole desktop comes
+        /// at once, in messages of at most the phone's size, and the changes
+        /// go on. Twice, the second time as Android says it.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
+        async fn live_rdp_xrdp_draws_nothing_while_hidden() {
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
+            let rec = Arc::new(Recorder::default());
+            let recorder = Arc::clone(&rec);
+            let settings = RdpSettings { nla: false, ..RdpSettings::default() };
+            let (ended, sent) = live_on(Device::PHONE, login, settings, new_vault(), true, 2, Some(rec as Arc<dyn LocalClipboard>), None, None, move |d: Driver| async move {
+                start_there(&d, &recorder, "draw").await;
+                let count = || d.sent.lock().unwrap().len();
+                for by_app in [false, true] {
+                    let say = |v| d.control.send(if by_app { Control::AppVisible(v) } else { Control::Visible(v) });
+                    let before = count();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    assert!(count() > before, "the terminal prints");
+                    let _ = say(false);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let hidden = count();
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    assert_eq!(kinds_of(&d.sent.lock().unwrap()[hidden..]), Vec::<u32>::new(), "nothing while hidden");
+                    let _ = say(true);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let back = rects_of(&d.sent.lock().unwrap()[hidden..]);
+                    let rows: u32 = back.iter().filter(|r| r.x == 0 && r.w == 1024).map(|r| u32::from(r.h)).sum();
+                    assert!(rows >= 768, "the whole desktop at once: {back:?}");
+                    let shown = count();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    assert!(count() > shown, "the server draws again");
+                }
+            })
+            .await;
+            assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            let largest = sent.iter().map(Vec::len).max().unwrap();
+            assert!(largest <= Device::PHONE.max_message + wire::HEADER_LEN, "{largest}");
+        }
+
+        /// A phone's window that stopped taking pictures (a channel message
+        /// lost for good): told so after `STALLED_AFTER`, and sent nothing
+        /// more.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
+        async fn live_rdp_xrdp_gives_up_on_a_stalled_window() {
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
+            let rec = Arc::new(Recorder::default());
+            let recorder = Arc::clone(&rec);
+            let settings = RdpSettings { nla: false, ..RdpSettings::default() };
+            let (ended, sent) = live_on(Device::PHONE, login, settings, new_vault(), true, 2, Some(rec as Arc<dyn LocalClipboard>), None, None, move |d: Driver| async move {
+                start_there(&d, &recorder, "draw").await;
+                d.drawing.store(false, Ordering::Relaxed);
+                tokio::time::sleep(STALLED_AFTER - Duration::from_secs(2)).await;
+                assert!(!d.gate.stalled(), "a slow phone is given time");
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                assert!(d.gate.stalled());
+                let count = d.sent.lock().unwrap().len();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(d.sent.lock().unwrap().len(), count, "nothing more goes there");
+            })
+            .await;
+            assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            assert!(!kinds_of(&sent).contains(&wire::ENDED), "a frozen channel is not told the end either");
+        }
+
+        /// A phone's other text size, on a server that takes no scale (xrdp
+        /// ignores the request): the session goes on with the desktop it has,
+        /// the user is told once, the next size is asked for as well, and
+        /// another desktop size still starts the desktop again.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
+        async fn live_rdp_xrdp_keeps_its_desktop_at_another_text_size() {
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
+            let rec = Arc::new(Recorder::default());
+            let recorder = Arc::clone(&rec);
+            let settings = RdpSettings { nla: false, ..RdpSettings::default() };
+            fn told(sent: &[Vec<u8>]) -> usize {
+                sent.iter().filter(|m| **m == wire::text(wire::NOTICE, wire::LOG_WARN, NO_WORD_ON_SCALE)).count()
+            }
+            let (ended, sent) = live_on(Device::PHONE, login, settings, new_vault(), true, 2, Some(rec as Arc<dyn LocalClipboard>), None, None, move |d: Driver| async move {
+                start_there(&d, &recorder, "draw").await;
+                let resize = |width, height, scale| d.control.send(Control::Resize { monitor: 0, width, height, scale }).unwrap();
+                let goes_on = |what: &'static str| {
+                    let sent = Arc::clone(&d.sent);
+                    async move {
+                        let before = sent.lock().unwrap().len();
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let sent = sent.lock().unwrap();
+                        assert!(kinds_of(&sent[before..]).contains(&wire::RECTS), "{what}: the desktop is still drawn");
+                        assert_eq!(desktops(&sent), [(1024, 768)], "{what}: the same desktop");
+                        assert_eq!(told(&sent), 1, "{what}: told once");
+                    }
+                };
+                // The same pixels, in units of another size.
+                resize(682, 512, 150);
+                let until = tokio::time::Instant::now() + DISPLAY_CONTROL_GRACE + RESIZE_GRACE;
+                while told(&d.sent.lock().unwrap()) == 0 {
+                    assert!(tokio::time::Instant::now() < until, "nothing was said: {:?}", d.log());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                goes_on("at 150%").await;
+                resize(512, 384, 200);
+                tokio::time::sleep(RESIZE_GRACE + Duration::from_secs(2)).await;
+                goes_on("at 200%").await;
+                resize(640, 360, 200);
+                let until = tokio::time::Instant::now() + Duration::from_secs(30);
+                while desktops(&d.sent.lock().unwrap()).last() != Some(&(1280, 720)) {
+                    assert!(tokio::time::Instant::now() < until, "another size is another desktop: {:?}", d.log());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await;
+            assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            assert_eq!(desktops(&sent), [(1024, 768), (1280, 720)]);
+            let asked: Vec<_> = sent.iter().filter(|m| kinds_of(std::slice::from_ref(*m)) == [wire::LOG]).map(|m| String::from_utf8_lossy(&m[9..]).to_string()).filter(|l| l.starts_with("Asked the server for ")).collect();
+            for scale in ["150%", "200%"] {
+                assert!(asked.iter().any(|l| l.contains(scale)), "{scale} was asked for: {asked:?}");
+            }
+        }
+
+        /// Characters typed as such (a phone's keyboard) arrive in a terminal
+        /// on the server, with Enter as a key.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
+        async fn live_rdp_xrdp_takes_typed_text() {
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
+            let rec = Arc::new(Recorder::default());
+            let recorder = Arc::clone(&rec);
+            let settings = RdpSettings { nla: false, ..RdpSettings::default() };
+            let (ended, sent) = live_on(Device::PHONE, login, settings, new_vault(), true, 2, Some(rec as Arc<dyn LocalClipboard>), None, None, move |d: Driver| async move {
+                start_there(&d, &recorder, "type").await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // What xrdp's US layout has: it drops the others by itself.
+                let line = "Solanum types: a-Z 42 {[\\@#]} aabb";
+                d.input.send(vec![InputEvent::Text { text: format!("{line}\n") }]).await.unwrap();
+                d.keys(&[(0x1C, true), (0x1C, false)]).await;
+                assert!(recorder.wait_for(&LocalContent::Text(format!("typed:{line}")), Duration::from_secs(15)).await, "{:?}", recorder.0.lock().unwrap());
+            })
+            .await;
+            assert_eq!(ended.kind, EndKind::Closed, "{ended:?}");
+            let keyboard: Vec<_> = sent.iter().filter(|m| u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::KEYBOARD).collect();
+            assert_eq!(keyboard, vec![&wire::keyboard(true, 0)], "said once: this server takes characters");
+            let k = kinds_of(&sent);
+            assert!(k.iter().position(|&k| k == wire::KEYBOARD) < k.iter().position(|&k| k == wire::DESKTOP), "before the desktop: {k:?}");
+        }
+
         /// The clipboard both ways with xrdp: the fixture's desktop answers
         /// text copied here starting `solanum-ping:` by copying `echo:` and
         /// the rest there (its openbox autostart), which lands here. Nothing
@@ -3784,7 +4622,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: scripts/rdp-test-server/run-live-tests.sh"]
         async fn live_rdp_xrdp_clipboard_both_ways() {
-            let Some(login) = xrdp_login("solanum-rdp-test") else { return eprintln!("SOLANUM_XRDP_PORT not set: skipped") };
+            let Some(login) = xrdp_login("solanum-rdp-test") else { return skipped("SOLANUM_XRDP_PORT not set") };
             let n = nonce();
             let recorder = Arc::new(Recorder::default());
             let (rec, sent_text) = (Arc::clone(&recorder), format!("solanum-ping:{n}"));
@@ -3811,7 +4649,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: needs SOLANUM_RDP_HOST/PORT/USER/PASSWORD (a test Windows server)"]
         async fn live_rdp_windows_two_monitors() {
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let second: Arc<StdMutex<Vec<Vec<u8>>>> = Arc::default();
             let (log2, watch2) = (Arc::clone(&second), Arc::clone(&second));
             let settings = RdpSettings { monitors: 2, ..RdpSettings::default() };
@@ -3868,7 +4706,7 @@ mod session {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "live: needs SOLANUM_RDP_HOST/PORT/USER/PASSWORD (a test Windows server)"]
         async fn live_rdp_windows_shared_folder() {
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let dir = std::env::temp_dir().join(format!("solanum-live-share-{:08x}", rand::random::<u32>()));
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("hello.txt"), b"from Solanum").unwrap();
@@ -3911,7 +4749,7 @@ mod session {
             const R: u16 = 0x13;
             const V: u16 = 0x2F;
             const ENTER: u16 = 0x1C;
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             // A space in the name too: Windows lists the drive under it whole.
             let dir = std::env::temp_dir().join(format!("Solanum share-{:08x}", rand::random::<u32>()));
             std::fs::create_dir_all(&dir).unwrap();
@@ -3995,7 +4833,7 @@ mod session {
             const R: u16 = 0x13;
             const V: u16 = 0x2F;
             const ENTER: u16 = 0x1C;
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let play = LocalContent::Text("powershell -NoP -C \"(New-Object Media.SoundPlayer (Get-ChildItem $env:windir\\Media\\*.wav)[0].FullName).PlaySync()\"".into());
             let recorder = Arc::new(Recorder::default());
             let (ended, sent) = live_driven(login, RdpSettings::default(), new_vault(), true, 3, Some(recorder as Arc<dyn LocalClipboard>), None, None, |d: Driver| async move {
@@ -4018,7 +4856,7 @@ mod session {
             if !logs.iter().any(|l| l.starts_with("Sound: ")) {
                 // Windows Server sends sound only with its audio service
                 // running and the policy allowing it (neither by default).
-                return eprintln!("live_rdp_windows_sound: the server did not start sound (Windows Server needs its \"Windows Audio\" service running and the policy \"Allow audio and video playback redirection\", fDisableCam 0): skipped. The session's log: {logs:#?}");
+                return skipped(&format!("the server did not start sound (Windows Server needs its \"Windows Audio\" service running and the policy \"Allow audio and video playback redirection\", fDisableCam 0). The session's log: {logs:#?}"));
             }
             let blocks = sent.iter().filter(|m| u32::from_le_bytes(m[..4].try_into().unwrap()) == wire::AUDIO).count();
             assert!(blocks > 0, "the sound played there reached the window: {logs:?}");
@@ -4036,7 +4874,7 @@ mod session {
             const V: u16 = 0x2F;
             const C: u16 = 0x2E;
             const DELETE: u16 = 0xE053;
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let n = nonce();
             let dir = std::env::temp_dir().join(format!("solanum-live-copy-{n}"));
             std::fs::create_dir_all(&dir).unwrap();
@@ -4104,7 +4942,7 @@ mod session {
             const HOME: u16 = 0xE047;
             const C: u16 = 0x2E;
             const ESC: u16 = 0x01;
-            let Some(login) = windows_login(None) else { return eprintln!("SOLANUM_RDP_* not set: skipped") };
+            let Some(login) = windows_login(None) else { return skipped("SOLANUM_RDP_* not set") };
             let text = LocalContent::Text(format!("solanum-clip-{}", nonce()));
             let recorder = Arc::new(Recorder::default());
             let (rec, offered, wanted) = (Arc::clone(&recorder), text.clone(), text.clone());
@@ -4160,6 +4998,10 @@ mod session {
                 login: RdpLogin { host: "127.0.0.1".into(), port, username: "u".into(), domain: None, password: Some("p".into()) },
                 settings: RdpSettings::default(),
                 display: Display { width: 800, height: 600, scale: 100 },
+                device: Device::COMPUTER,
+                left_out: Vec::new(),
+                shown: Shown::default(),
+                gate: Arc::default(),
                 db: Arc::new(StdMutex::new(None)),
                 fp_txs: Arc::clone(&ssh.fp_txs),
                 epoch: ssh.epoch(),
@@ -4201,61 +5043,60 @@ pub async fn rdp_connect(
     height: u32,
     scale: u32,
     password: Option<String>,
+    keyboard_layout: Option<u32>,
     frames: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
 ) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (&state, &db, &window, &session_id, server_id, width, height, scale, &password, &frames);
-        Err(NOT_ON_ANDROID.into())
+    let device = Device::HERE;
+    let epoch = state.epoch();
+    if epoch.closing() {
+        return Err(crate::ssh_manager::PROFILE_CLOSING_MSG.into());
     }
+    let (mut login, settings, jump, name) = {
+        let guard = db.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        let name: String = conn.query_row("SELECT COALESCE(name, '') FROM servers WHERE id = ?1", [server_id], |r| r.get(0)).map_err(row_missing)?;
+        (login_of_server(conn, server_id)?, settings_of_server(conn, server_id)?, jump_of_server(conn, server_id)?, name)
+    };
+    let (settings, left_out) = settings.with_layout(keyboard_layout).for_device(&device);
+    if let Some(p) = password.filter(|p| !p.is_empty()) {
+        login.password = Some(p);
+    }
+    // A shared folder must be one this computer may share (checked here,
+    // at every connect: the profile may come from another computer).
+    let drive = if settings.shares_drive() {
+        use tauri::Manager as _;
+        let data_dir = crate::profiles_dir(window.app_handle()).ok();
+        Some(crate::rdp_drive::checked_root(&settings.drive, data_dir.as_deref())?)
+    } else {
+        None
+    };
+    // Files copied on the server are fetched into a folder of this
+    // session's own (in the app's cache, owner-only).
     #[cfg(not(target_os = "android"))]
-    {
-        let epoch = state.epoch();
-        if epoch.closing() {
-            return Err(crate::ssh_manager::PROFILE_CLOSING_MSG.into());
-        }
-        let (mut login, settings, jump, name) = {
-            let guard = db.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
-            let conn = guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
-            let name: String = conn.query_row("SELECT COALESCE(name, '') FROM servers WHERE id = ?1", [server_id], |r| r.get(0)).map_err(row_missing)?;
-            (login_of_server(conn, server_id)?, settings_of_server(conn, server_id)?, jump_of_server(conn, server_id)?, name)
-        };
-        if let Some(p) = password.filter(|p| !p.is_empty()) {
-            login.password = Some(p);
-        }
-        // A shared folder must be one this computer may share (checked here,
-        // at every connect: the profile may come from another computer).
-        let drive = if settings.shares_drive() {
-            use tauri::Manager as _;
-            let data_dir = crate::profiles_dir(window.app_handle()).ok();
-            Some(crate::rdp_drive::checked_root(&settings.drive, data_dir.as_deref())?)
-        } else {
-            None
-        };
-        // Files copied on the server are fetched into a folder of this
-        // session's own (in the app's cache, owner-only).
-        let files_dir = (settings.clipboard && settings.files).then(|| files_dir_of(&window, &session_id)).flatten();
-        let display = display(&settings, width, height, scale);
-        let sink: Sink = Arc::new(move |bytes| frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok());
-        let (db, fp_txs, run_epoch) = (Arc::clone(&db.conn), Arc::clone(&state.fp_txs), epoch.clone());
-        let info = SessionInfo { clipboard: settings.clipboard, monitors: settings.monitors.clamp(1, MAX_MONITORS), name };
-        let clipboard = settings.clipboard.then(|| Arc::new(AppClipboard(window)) as Arc<dyn crate::rdp_clipboard::LocalClipboard>);
-        // The other monitors start at the tab's size, until their windows say.
-        let extra = vec![ExtraMonitor { size: monitor_size(display.width, display.height), shown: true }; usize::from(info.monitors) - 1];
-        let windows = vec![None; extra.len()];
-        state
-            .rdp_sessions
-            .start(&session_id, info, move |_, inbox| async move {
-                let _ = run(Session { login, settings, display, db, fp_txs, epoch: run_epoch, sink, inbox, prompt_timeout: PROMPT_TIMEOUT, clipboard, jump, drive, files_dir, extra, windows }).await;
-            })
-            .await;
-        // A lock that began meanwhile has stopped the sessions it saw.
-        if !epoch.current() {
-            state.rdp_sessions.stop(&session_id).await;
-            return Err(crate::ssh_manager::PROFILE_CLOSING_MSG.into());
-        }
-        Ok(())
+    let files_dir = (settings.clipboard && settings.files).then(|| files_dir_of(&window, &session_id)).flatten();
+    #[cfg(target_os = "android")]
+    let files_dir = None;
+    let display = display(&settings, width, height, scale, &device);
+    let gate = Arc::new(Gate::default());
+    let sink = gate.unless_stalled(Arc::new(move |bytes| frames.send(tauri::ipc::InvokeResponseBody::Raw(bytes)).is_ok()));
+    let (db, fp_txs, run_epoch) = (Arc::clone(&db.conn), Arc::clone(&state.fp_txs), epoch.clone());
+    let info = SessionInfo { clipboard: settings.clipboard, monitors: settings.monitors.clamp(1, MAX_MONITORS), name, gate: Arc::clone(&gate) };
+    let clipboard = settings.clipboard.then(|| Arc::new(AppClipboard(window)) as Arc<dyn crate::rdp_clipboard::LocalClipboard>);
+    // The other monitors start at the tab's size, until their windows say.
+    let extra = vec![ExtraMonitor { size: monitor_size(display.width, display.height), shown: true }; usize::from(info.monitors) - 1];
+    let windows = vec![None; extra.len()];
+    state
+        .rdp_sessions
+        .start(&session_id, info, move |_, inbox| async move {
+            let _ = run(Session { login, settings, display, device, left_out, shown: Shown::default(), gate, db, fp_txs, epoch: run_epoch, sink, inbox, prompt_timeout: PROMPT_TIMEOUT, clipboard, jump, drive, files_dir, extra, windows }).await;
+        })
+        .await;
+    // A lock that began meanwhile has stopped the sessions it saw.
+    if !epoch.current() {
+        state.rdp_sessions.stop(&session_id).await;
+        return Err(crate::ssh_manager::PROFILE_CLOSING_MSG.into());
     }
+    Ok(())
 }
 
 /// What a window that does not show a monitor is told when it calls one of
@@ -4389,6 +5230,14 @@ pub async fn rdp_monitor_attach(
     state.rdp_sessions.attach(&session_id, monitor, sink)
 }
 
+/// The session's desktop is shown in its tab, or no longer is (another tab, or
+/// Solanum in the background): while it is not, nothing is drawn or played, and
+/// the server is asked to stop drawing.
+#[tauri::command]
+pub fn rdp_visible(state: tauri::State<'_, crate::ssh_manager::SshState>, session_id: String, visible: bool) -> Result<(), String> {
+    state.rdp_sessions.visible(&session_id, visible)
+}
+
 /// Mouse and keyboard input for a session, from the window of its monitor
 /// (none given: the tab).
 #[tauri::command]
@@ -4408,11 +5257,13 @@ pub fn rdp_input(
 /// held locked for the process's life: another Solanum (another profile, its
 /// session ids starting over) never empties it, and the start-up sweep removes
 /// only the folders of processes that are gone (D-007).
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) struct ProcessRoot {
     pub dir: std::path::PathBuf,
     _lock: std::fs::File,
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 impl ProcessRoot {
     pub(crate) fn create(base: &std::path::Path) -> std::io::Result<ProcessRoot> {
         // A few times: a failure is kept for the process's life (`files_dir_of`),
@@ -4475,6 +5326,7 @@ impl ProcessRoot {
 /// that builds before the per-process folder made directly there. A folder a
 /// live process holds, or whose lock this system cannot tell about, stays;
 /// anything else is not Solanum's and stays too.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn sweep_files_roots(base: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for entry in entries.flatten() {
@@ -4520,24 +5372,26 @@ fn file_clipboard() -> Option<&'static StdMutex<arboard::Clipboard>> {
     CLIPBOARD.get_or_init(|| arboard::Clipboard::new().ok().map(StdMutex::new)).as_ref()
 }
 
-/// This computer's clipboard for a session: the clipboard plugin (files:
+/// This device's clipboard for a session: the clipboard plugin (files:
 /// `file_clipboard`), written only while Solanum's window has the focus.
-#[cfg(not(target_os = "android"))]
 struct AppClipboard(tauri::WebviewWindow);
 
-#[cfg(not(target_os = "android"))]
 impl crate::rdp_clipboard::LocalClipboard for AppClipboard {
     fn write(&self, content: crate::rdp_clipboard::LocalContent) -> Result<(), String> {
         use crate::rdp_clipboard::LocalContent;
         use tauri::Manager as _;
         use tauri_plugin_clipboard_manager::ClipboardExt;
-        if !crate::clipboard_read_allowed(self.0.is_focused()) {
+        if !crate::window_in_use(&self.0) {
             return Err("Solanum's window does not have the focus".into());
         }
         let clipboard = self.0.app_handle().clipboard();
         match content {
             LocalContent::Text(t) => clipboard.write_text(t).map_err(|e| e.to_string()),
+            #[cfg(target_os = "android")]
+            LocalContent::Image(_) | LocalContent::Files(_) => Err("only text can go there on Android".into()),
+            #[cfg(not(target_os = "android"))]
             LocalContent::Image(i) => clipboard.write_image(&tauri::image::Image::new(&i.pixels, i.width, i.height)).map_err(|e| e.to_string()),
+            #[cfg(not(target_os = "android"))]
             LocalContent::Files(paths) => {
                 let files = file_clipboard().ok_or("the clipboard cannot hold files here")?;
                 let mut files = files.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4580,31 +5434,34 @@ fn read_local_clipboard(window: &tauri::WebviewWindow) -> crate::rdp_clipboard::
 /// window does. Taking it, the clipboard here is read (only while Solanum's
 /// window has the focus: the terminal's rule) and offered to the server if it
 /// changed, and a copy made on the server meanwhile comes here. Nothing is
-/// read for a server that does not share the clipboard.
+/// read for a server that does not share the clipboard. `turn` orders the
+/// window's words (`RdpSessions::clipboard`).
 #[tauri::command]
-pub async fn rdp_clipboard(state: tauri::State<'_, crate::ssh_manager::SshState>, window: tauri::WebviewWindow, session_id: String, active: bool) -> Result<(), String> {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (&state, &window, &session_id, active);
-        Err(NOT_ON_ANDROID.into())
+pub async fn rdp_clipboard(state: tauri::State<'_, crate::ssh_manager::SshState>, window: tauri::WebviewWindow, session_id: String, turn: u64, active: bool) -> Result<(), String> {
+    if !state.rdp_sessions.shares_clipboard(&session_id) {
+        return Ok(());
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        if !state.rdp_sessions.shares_clipboard(&session_id) {
-            return Ok(());
-        }
-        let active = active && crate::clipboard_read_allowed(window.is_focused());
-        let content = if active {
-            // Off the async workers, as the terminal's paste does: the
-            // system's clipboard can take a moment to answer.
+    let active = active && crate::window_in_use(&window);
+    let content = if !active {
+        None
+    } else {
+        // Off the async workers, as the terminal's paste does: the system's
+        // clipboard can take a moment to answer.
+        #[cfg(not(target_os = "android"))]
+        {
             let w = window.clone();
             Some(tokio::task::spawn_blocking(move || read_local_clipboard(&w)).await.map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        state.rdp_sessions.clipboard(&session_id, active, content);
-        Ok(())
-    }
+        }
+        // Android's clipboard not read is not an empty one: what the server
+        // was offered stays.
+        #[cfg(target_os = "android")]
+        {
+            use tauri::Manager as _;
+            crate::android::clipboard_text(window.app_handle()).await.ok().flatten().map(crate::rdp_clipboard::LocalContent::Text)
+        }
+    };
+    state.rdp_sessions.clipboard(&session_id, turn, active, content);
+    Ok(())
 }
 
 /// "Save to…" for files copied on the server that were too many to fetch by
@@ -4621,12 +5478,16 @@ pub async fn rdp_save_files(state: tauri::State<'_, crate::ssh_manager::SshState
     #[cfg(not(target_os = "android"))]
     {
         let Some(picked) = rfd::AsyncFileDialog::new().set_title("Save the files copied on the server").pick_folder().await else { return Ok(false) };
-        let dir = picked.path().canonicalize().map_err(|e| format!("That folder cannot be used ({e})."))?;
-        if !dir.is_dir() {
-            return Err("That is not a folder.".into());
-        }
-        crate::local_path::guard_local_path(dir.join("solanum-save-check"), crate::local_path::LocalAccess::Write)?;
-        state.rdp_sessions.save_files(&session_id, dir, offer)?;
+        let picked = picked.path().to_path_buf();
+        let dir = crate::on_disk(move || {
+            // The link the user may have picked is followed here, once; the folder is
+            // held from now to the end.
+            let dir = crate::inside::real_path(&picked).and_then(|real| crate::inside::reach(&real));
+            let dir = dir.map_err(|e| format!("That folder cannot be used ({e})."))?;
+            crate::local_path::may_save_in(&dir, &crate::local_path::Rules::here())?;
+            Ok(dir)
+        });
+        state.rdp_sessions.save_files(&session_id, dir.await?, offer)?;
         Ok(true)
     }
 }
@@ -4682,11 +5543,11 @@ mod tests {
     fn the_desktop_takes_the_tab_unless_a_size_is_saved() {
         let d = |w, h, s| Display { width: w, height: h, scale: s };
         let fit = RdpSettings::default();
-        assert_eq!(display(&fit, 1951, 991, 100), d(1950, 991, 100), "an even width");
-        assert_eq!(display(&fit, 50, 9000, 100), d(200, 8192, 100), "within range");
+        assert_eq!(display(&fit, 1951, 991, 100, &Device::COMPUTER), d(1950, 991, 100), "an even width");
+        assert_eq!(display(&fit, 50, 9000, 100, &Device::COMPUTER), d(200, 8192, 100), "within range");
         let fixed = RdpSettings { width: 1280, height: 720, nla: true, ..RdpSettings::default() };
-        assert_eq!(display(&fixed, 333, 444, 100), d(1280, 720, 100));
-        assert_eq!(display(&fixed, 333, 444, 200), d(1280, 720, 100), "a saved size is used as it is");
+        assert_eq!(display(&fixed, 333, 444, 100, &Device::COMPUTER), d(1280, 720, 100));
+        assert_eq!(display(&fixed, 333, 444, 200, &Device::COMPUTER), d(1280, 720, 100), "a saved size is used as it is");
     }
 
     /// On a scaled screen a desktop that fits the tab is sized in the
@@ -4696,14 +5557,55 @@ mod tests {
     fn a_scaled_screen_gets_a_desktop_in_its_own_pixels() {
         let d = |w, h, s| Display { width: w, height: h, scale: s };
         let fit = RdpSettings::default();
-        assert_eq!(display(&fit, 1000, 700, 150), d(1500, 1050, 150));
-        assert_eq!(display(&fit, 1000, 700, 200), d(2000, 1400, 200));
-        assert_eq!(display(&fit, 1000, 700, 90), d(1000, 700, 100), "a zoomed-out page is not a scaled screen");
-        assert_eq!(display(&fit, 1000, 700, 900), d(5000, 3500, 500), "Windows' largest scale");
-        assert_eq!(display(&fit, 5000, 5000, 200), d(8192, 8192, 200), "within range");
+        assert_eq!(display(&fit, 1000, 700, 150, &Device::COMPUTER), d(1500, 1050, 150));
+        assert_eq!(display(&fit, 1000, 700, 200, &Device::COMPUTER), d(2000, 1400, 200));
+        assert_eq!(display(&fit, 1000, 700, 90, &Device::COMPUTER), d(1000, 700, 100), "a zoomed-out page is not a scaled screen");
+        assert_eq!(display(&fit, 1000, 700, 900, &Device::COMPUTER), d(5000, 3500, 500), "Windows' largest scale");
+        assert_eq!(display(&fit, 5000, 5000, 200, &Device::COMPUTER), d(8192, 8192, 200), "within range");
         let off = RdpSettings { hidpi: false, ..RdpSettings::default() };
-        assert_eq!(display(&off, 1000, 700, 200), d(1000, 700, 100));
+        assert_eq!(display(&off, 1000, 700, 200, &Device::COMPUTER), d(1000, 700, 100));
         assert_eq!((device_scale(100), device_scale(125), device_scale(150), device_scale(175), device_scale(200), device_scale(300)), (100, 100, 140, 140, 180, 180));
+    }
+
+    /// A phone's desktop stays within what it can hold, with its shape kept,
+    /// whatever the tab, the saved size and the scale say.
+    #[test]
+    fn a_phones_desktop_is_bounded_and_keeps_its_shape() {
+        let phone = Device::PHONE;
+        let fit = RdpSettings::default();
+        assert_eq!(display(&fit, 2400, 1080, 150, &phone).scale, 150, "the scale is the page's to choose");
+        assert_eq!(display(&fit, 1600, 720, 100, &phone), Display { width: 1600, height: 720, scale: 100 }, "within the limits: as asked");
+        let sizes = [(8192, 8192), (8192, 200), (200, 8192), (5120, 2880), (3840, 2160), (4096, 2304), (200, 200), (u32::MAX, u32::MAX)];
+        for (w, h) in sizes {
+            let settings = RdpSettings { width: w, height: h, ..RdpSettings::default() };
+            let d = display(&settings, 800, 600, 100, &phone);
+            let (dw, dh) = (u32::from(d.width), u32::from(d.height));
+            assert!(dw.max(dh) <= phone.max_side && u64::from(dw) * u64::from(dh) <= phone.max_area, "{w} x {h} gave {d:?}");
+            assert!(dw >= MIN_SIZE && dh >= MIN_SIZE && dw % 2 == 0, "{w} x {h} gave {d:?}");
+            assert!(desktop_fits(1, (d.width, d.height), &phone), "what is asked for is taken: {d:?}");
+        }
+        let wide = RdpSettings { width: 5120, height: 2880, ..RdpSettings::default() };
+        let d = display(&wide, 800, 600, 100, &phone);
+        let shape = f64::from(d.width) / f64::from(d.height);
+        assert!((shape - 16.0 / 9.0).abs() < 0.01, "{d:?}");
+        assert!(!desktop_fits(1, (4096, 4096), &phone), "each side fits, not the whole");
+        assert!(!desktop_fits(1, (5000, 200), &phone), "a side too long");
+        assert!(desktop_fits(1, (3840, 2160), &phone));
+    }
+
+    /// The saved settings a phone has nothing for are left out of the session
+    /// and named; a computer keeps every one.
+    #[test]
+    fn a_phone_leaves_out_what_it_does_not_have() {
+        let saved = RdpSettings { drive: "/srv/share".into(), drive_writable: true, monitors: 3, ..RdpSettings::default() };
+        assert!(saved.files, "on by default");
+        let (here, left_out) = saved.clone().for_device(&Device::COMPUTER);
+        assert_eq!((here, left_out), (saved.clone(), vec![]));
+        let (here, left_out) = saved.clone().for_device(&Device::PHONE);
+        assert_eq!(left_out, vec!["the shared folder", "the other monitors"]);
+        assert_eq!(here, RdpSettings { files: false, drive: String::new(), drive_writable: false, monitors: 1, ..saved });
+        let (_, left_out) = RdpSettings::default().for_device(&Device::PHONE);
+        assert!(left_out.is_empty(), "nothing to say about a server's usual settings: {left_out:?}");
     }
 
     #[test]
@@ -4741,7 +5643,7 @@ mod tests {
         let rdp = rdp_row(&conn, "custom_pass", Some("alice"), Some("pw"), None);
         assert!(jump_of_server(&conn, rdp).unwrap().is_none());
         conn.execute(
-            "INSERT INTO servers (id, name, host, port, auth_type, username, password, connection_type) VALUES (40, 'bastion', 'bastion.example', 2222, 'custom_pass', 'ops', 'hop-pw', 'ssh')",
+            "INSERT INTO servers (id, name, host, port, auth_type, username, password, connection_type, compression) VALUES (40, 'bastion', 'bastion.example', 2222, 'custom_pass', 'ops', 'hop-pw', 'ssh', 1)",
             [],
         )
         .unwrap();
@@ -4749,6 +5651,13 @@ mod tests {
         let hop = jump_of_server(&conn, rdp).unwrap().unwrap();
         assert_eq!((hop.host.as_str(), hop.port, hop.username.as_str(), hop.password.as_deref()), ("bastion.example", 2222, "ops", Some("hop-pw")));
         assert!(hop.jump.is_none());
+        assert!(!hop.policy.compress, "it carries TLS, whatever its own setting");
+        // Reached through another one, which is not compressed either.
+        conn.execute("INSERT INTO servers (id, name, host, port, auth_type, username, password, compression) VALUES (41, 'outer', 'outer.example', 22, 'custom_pass', 'ops', 'pw', 1)", []).unwrap();
+        conn.execute("UPDATE servers SET jump_host_id = 41 WHERE id = 40", []).unwrap();
+        let hop = jump_of_server(&conn, rdp).unwrap().unwrap();
+        assert!(!hop.policy.compress && !hop.jump.expect("the outer one").policy.compress);
+        conn.execute("UPDATE servers SET jump_host_id = NULL WHERE id = 40", []).unwrap();
 
         conn.execute("UPDATE servers SET connection_type = 'serial' WHERE id = 40", []).unwrap();
         assert!(jump_of_server(&conn, rdp).err().unwrap().contains("JUMP_HOST"), "not an SSH server");
@@ -4858,6 +5767,50 @@ mod tests {
         assert_eq!(p.take().len(), 1, "many: their box");
     }
 
+    /// A phone's pictures go in messages of a bounded size: cut into rows,
+    /// every pixel once, nothing left behind.
+    #[test]
+    fn a_large_change_is_cut_into_messages_of_a_bounded_size() {
+        let (width, height) = (1600u16, 720u16);
+        let sets = [
+            vec![Rect { x: 0, y: 0, w: width, h: height }],
+            vec![Rect { x: 0, y: 0, w: 300, h: 200 }, Rect { x: 1000, y: 500, w: 600, h: 220 }, Rect { x: 700, y: 10, w: 1, h: 700 }],
+            vec![Rect { x: 1599, y: 719, w: 1, h: 1 }],
+        ];
+        for max in [1, 7, 6_408, 100_000, Device::PHONE.max_message, usize::MAX] {
+            for set in &sets {
+                let mut p = Pending::default();
+                for r in set {
+                    p.add(*r);
+                }
+                let mut seen = vec![0u8; usize::from(width) * usize::from(height)];
+                let mut messages = 0;
+                while !p.is_empty() {
+                    let part = p.take_up_to(max);
+                    messages += 1;
+                    assert!(!part.is_empty() && messages <= 3 * 720, "{max}: each message moves on");
+                    let bytes: usize = part.iter().map(|r| 8 + r.area() as usize * 4).sum();
+                    let one_row = part.len() == 1 && part[0].h == 1;
+                    assert!(bytes <= max || one_row, "{max}: {bytes} bytes in {part:?}");
+                    for r in &part {
+                        assert!(r.w > 0 && r.h > 0, "{part:?}");
+                        for y in r.y..r.y + r.h {
+                            for x in r.x..r.x + r.w {
+                                seen[usize::from(y) * usize::from(width) + usize::from(x)] += 1;
+                            }
+                        }
+                    }
+                }
+                let wanted: u64 = set.iter().map(Rect::area).sum();
+                assert_eq!(seen.iter().map(|&n| u64::from(n)).sum::<u64>(), wanted, "{max}: every pixel sent");
+                assert!(seen.iter().all(|&n| n <= 1), "{max}: none twice");
+                if max == usize::MAX {
+                    assert_eq!(messages, 1, "a computer sends it at once");
+                }
+            }
+        }
+    }
+
     /// Monitors sit side by side, even-width; a change to the desktop is cut
     /// into each monitor's part, in that monitor's own coordinates.
     #[test]
@@ -4881,15 +5834,15 @@ mod tests {
     /// ask for (`MAX_SIZE` a monitor), and a pointer to MS-RDPBCGR's largest.
     #[test]
     fn a_desktop_or_pointer_larger_than_solanum_asks_for_is_refused() {
-        assert!(!desktop_fits(1, (65535, 65535)), "16 GiB");
-        assert!(desktop_fits(1, (8192, 8192)));
-        assert!(desktop_fits(1, (1920, 1080)));
-        assert!(!desktop_fits(1, (8193, 600)));
-        assert!(!desktop_fits(1, (800, 8193)));
-        assert!(!desktop_fits(2, (2 * 8192 + 1, 8192)), "two monitors");
-        assert!(desktop_fits(2, (2 * 8192, 8192)));
-        assert!(desktop_fits(usize::from(MAX_MONITORS), (u16::try_from(4 * 8192 - 2).unwrap(), 8192)));
-        assert!(!desktop_fits(1, (0, 600)) && !desktop_fits(1, (800, 0)), "a desktop of no size");
+        assert!(!desktop_fits(1, (65535, 65535), &Device::COMPUTER), "16 GiB");
+        assert!(desktop_fits(1, (8192, 8192), &Device::COMPUTER));
+        assert!(desktop_fits(1, (1920, 1080), &Device::COMPUTER));
+        assert!(!desktop_fits(1, (8193, 600), &Device::COMPUTER));
+        assert!(!desktop_fits(1, (800, 8193), &Device::COMPUTER));
+        assert!(!desktop_fits(2, (2 * 8192 + 1, 8192), &Device::COMPUTER), "two monitors");
+        assert!(desktop_fits(2, (2 * 8192, 8192), &Device::COMPUTER));
+        assert!(desktop_fits(usize::from(MAX_MONITORS), (u16::try_from(4 * 8192 - 2).unwrap(), 8192), &Device::COMPUTER));
+        assert!(!desktop_fits(1, (0, 600), &Device::COMPUTER) && !desktop_fits(1, (800, 0), &Device::COMPUTER), "a desktop of no size");
         assert!(wire::pointer(384, 384, 0, 0, &vec![0; 384 * 384 * 4]).is_some());
         assert!(wire::pointer(385, 1, 0, 0, &vec![0; 385 * 4]).is_none(), "wider than a large pointer");
         assert!(wire::pointer(1, 385, 0, 0, &vec![0; 385 * 4]).is_none());
@@ -5125,6 +6078,10 @@ mod tests {
                     login: RdpLogin { host: "127.0.0.1".into(), port, username: "u".into(), domain: None, password: Some("p".into()) },
                     settings: RdpSettings::default(),
                     display: Display { width: 800, height: 600, scale: 100 },
+                    device: Device::COMPUTER,
+                    left_out: Vec::new(),
+                    shown: Shown::default(),
+                    gate: Arc::default(),
                     db: Arc::new(StdMutex::new(None)),
                     fp_txs,
                     epoch,
@@ -5212,6 +6169,157 @@ mod tests {
         let err = sessions.input("session-9", vec![InputEvent::ReleaseAll; MAX_INPUT_EVENTS + 1]).unwrap_err();
         assert!(err.contains("TOO_MUCH_INPUT"), "{err}");
         assert!(sessions.input("session-9", vec![InputEvent::ReleaseAll; MAX_INPUT_EVENTS]).unwrap_err().contains("NOT_CONNECTED"));
+        let text = |n: usize| InputEvent::Text { text: "é".repeat(n) };
+        assert!(sessions.input("session-9", vec![text(MAX_TEXT_INPUT / 4), text(MAX_TEXT_INPUT / 4 + 1)]).unwrap_err().contains("TOO_MUCH_INPUT"), "counted together");
+        assert!(sessions.input("session-9", vec![text(MAX_TEXT_INPUT / 4); 2]).unwrap_err().contains("NOT_CONNECTED"));
+    }
+
+    /// Hidden by its page, or by Android: either is enough, and a page that
+    /// says it is shown runs again, whatever Android said last.
+    #[test]
+    fn a_desktop_is_shown_when_its_page_and_the_app_are() {
+        let mut shown = Shown::default();
+        assert!(shown.both());
+        shown.page(false);
+        assert!(!shown.both());
+        shown.app = false;
+        shown.page(true);
+        assert!(shown.both(), "the app's word came late");
+        shown.app = false;
+        assert!(!shown.both(), "a page put to sleep before it could say so");
+        shown.app = true;
+        assert!(shown.both());
+    }
+
+    /// Nothing goes to a stalled window, and only sound is held back from a
+    /// hidden one here (pictures and pointers are the loop's).
+    #[test]
+    fn a_stalled_window_gets_nothing_and_a_hidden_one_no_sound() {
+        let sent: Arc<StdMutex<Vec<u32>>> = Arc::default();
+        let log = Arc::clone(&sent);
+        let gate = Arc::new(Gate::default());
+        let sink = gate.unless_stalled(Arc::new(move |m: Vec<u8>| {
+            log.lock().unwrap().push(u32::from_le_bytes(m[..4].try_into().unwrap()));
+            true
+        }));
+        let sound = gate.unless_hidden(Arc::clone(&sink));
+        let audio = || wire::audio(2, 48_000, &[0; 8]);
+        let line = || wire::text(wire::LOG, wire::LOG_INFO, "Sound: 48000 Hz, stereo.");
+        assert!(sound(audio()));
+        gate.hidden.store(true, Ordering::Relaxed);
+        assert!(sound(audio()) && sound(line()) && sink(audio()));
+        assert_eq!(*sent.lock().unwrap(), [wire::AUDIO, wire::LOG, wire::AUDIO], "only the sound channel's blocks are held back");
+        gate.hidden.store(false, Ordering::Relaxed);
+        assert!(sound(audio()));
+        gate.stalled.store(true, Ordering::Relaxed);
+        assert!(sound(audio()) && sink(line()), "not an error: the session goes on until its page connects again");
+        assert_eq!(sent.lock().unwrap().len(), 4);
+    }
+
+    /// Hidden, the windows get nothing and what they missed is kept: the
+    /// newest pointer, and that the desktop changed size. A session that
+    /// starts hidden (or starts again at another size) hears it at once.
+    #[test]
+    fn a_hidden_desktop_keeps_what_its_windows_missed() {
+        let mut c = Curtain::default();
+        assert_eq!(c.turn(true), None, "shown from the start");
+        assert_eq!(c.pointer(Some(vec![1])), Some(vec![1]));
+        assert!(!c.reactivated());
+        assert_eq!(c.turn(false), Some(Turn::Hidden));
+        assert_eq!(c.turn(false), None);
+        assert_eq!(c.pointer(Some(vec![2])), None);
+        assert_eq!(c.pointer(Some(vec![3])), None);
+        assert_eq!(c.pointer(None), None, "a pointer that could not be read replaces nothing");
+        assert!(c.reactivated(), "the server is told again not to draw");
+        assert_eq!(c.turn(true), Some(Turn::Shown { resized: true, pointer: Some(vec![3]) }));
+        assert_eq!(c.turn(false), Some(Turn::Hidden));
+        assert_eq!(c.turn(true), Some(Turn::Shown { resized: false, pointer: None }), "each once");
+
+        let mut shown = Shown::default();
+        shown.page(false);
+        assert_eq!(Curtain::default().turn(shown.both()), Some(Turn::Hidden));
+    }
+
+    /// Reading the clipboard takes a moment: "in use" that arrives after the
+    /// "no longer" that followed it is dropped.
+    #[tokio::test]
+    async fn an_older_word_about_the_clipboard_is_dropped() {
+        let sessions = Arc::new(RdpSessions::new());
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let info = SessionInfo { clipboard: true, ..SessionInfo::default() };
+        sessions
+            .start("session-1", info, move |_, inbox| async move {
+                let SessionInbox { mut control, input: _input } = inbox;
+                while let Some(c) = control.recv().await {
+                    let _ = seen_tx.send(format!("{c:?}"));
+                    if matches!(c, Control::Stop) {
+                        return;
+                    }
+                }
+            })
+            .await;
+        for (turn, active) in [(1, true), (3, false), (2, true), (4, true)] {
+            sessions.clipboard("session-1", turn, active, None);
+        }
+        sessions.stop("session-1").await;
+        let mut seen = Vec::new();
+        while let Some(s) = seen_rx.recv().await {
+            seen.push(s);
+        }
+        assert_eq!(seen, ["Clipboard(active: true)", "Clipboard(active: false)", "Clipboard(active: true)", "Stop"]);
+    }
+
+    /// What is typed may be a password: no debug output holds it.
+    #[test]
+    fn typed_text_is_never_printed() {
+        let events = vec![InputEvent::Text { text: "hunter2é".into() }, InputEvent::Key { code: 0x1E, down: true }];
+        assert_eq!(format!("{events:?}"), "[Text(9 bytes), Key(down: true)]");
+    }
+
+    /// The window's and Android's word reach the session; a session that
+    /// starts while the app is in the background knows it from the start; a
+    /// stalled window is told, whatever it sends.
+    #[tokio::test]
+    async fn a_session_hears_whether_it_is_shown() {
+        let sessions = Arc::new(RdpSessions::new());
+        assert!(sessions.visible("session-1", true).unwrap_err().contains("NOT_CONNECTED"));
+        sessions.app_visible(false);
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let gate = Arc::new(Gate::default());
+        let info = SessionInfo { gate: Arc::clone(&gate), ..SessionInfo::default() };
+        sessions
+            .start("session-1", info, move |_, inbox| async move {
+                let SessionInbox { mut control, input: _input } = inbox;
+                while let Some(c) = control.recv().await {
+                    let _ = seen_tx.send(format!("{c:?}"));
+                    if matches!(c, Control::Stop) {
+                        return;
+                    }
+                }
+            })
+            .await;
+        assert_eq!(seen_rx.recv().await.unwrap(), "AppVisible(false)", "from the start");
+        sessions.app_visible(true);
+        assert_eq!(seen_rx.recv().await.unwrap(), "AppVisible(true)");
+        sessions.visible("session-1", false).unwrap();
+        assert_eq!(seen_rx.recv().await.unwrap(), "Visible(false)");
+        gate.stalled.store(true, Ordering::Relaxed);
+        for refused in [sessions.visible("session-1", true), sessions.input("session-1", vec![InputEvent::ReleaseAll])] {
+            assert!(refused.unwrap_err().contains("WINDOW_STALLED"));
+        }
+        sessions.stop("session-1").await;
+        assert_eq!(seen_rx.recv().await.unwrap(), "Stop");
+    }
+
+    /// The layout a phone's shortcuts use is told only to a server whose
+    /// saved one is its own, and only one Solanum knows.
+    #[test]
+    fn a_phones_layout_never_replaces_the_saved_one() {
+        let with = |saved, told| RdpSettings { keyboard_layout: saved, ..RdpSettings::default() }.with_layout(told).keyboard_layout;
+        assert_eq!(with(0, Some(0x040C)), 0x040C);
+        assert_eq!(with(0x0407, Some(0x040C)), 0x0407);
+        assert_eq!(with(0, None), 0);
+        assert_eq!(with(0, Some(0xDEAD_BEEF)), 0);
     }
 
     #[tokio::test]
@@ -5219,7 +6327,7 @@ mod tests {
         let sessions = Arc::new(RdpSessions::new());
         let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
         let s = Arc::clone(&sessions);
-        let info = SessionInfo { clipboard: false, monitors: 3, name: "desk".into() };
+        let info = SessionInfo { monitors: 3, name: "desk".into(), ..SessionInfo::default() };
         let first = sessions
             .start("session-1", info, move |_, inbox| async move {
                 // Bound whole: an async block would capture only the field it uses.

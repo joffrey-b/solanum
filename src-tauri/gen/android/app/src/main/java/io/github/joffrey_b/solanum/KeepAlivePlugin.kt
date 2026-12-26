@@ -21,6 +21,13 @@ class ScreenPrivacyArgs {
 }
 
 @InvokeArg
+class RemoteDesktopArgs {
+    var shown: Boolean = false
+    var fullscreen: Boolean = false
+    var used: Boolean = false
+}
+
+@InvokeArg
 class PickProfileArgs {
     var maxBytes: Long = 0
 }
@@ -62,6 +69,30 @@ class KeepAlivePlugin(activity: Activity) : Plugin(activity) {
             ScreenPrivacy.set(app, args.on)
             KeepAlive.currentActivity()?.let { ScreenPrivacy.apply(it) }
             invoke.resolve()
+        }
+    }
+
+    @Command
+    fun setRemoteDesktop(invoke: Invoke) {
+        val args = invoke.parseArgs(RemoteDesktopArgs::class.java)
+        main.post {
+            val activity = KeepAlive.currentActivity()
+            val answer = JSObject()
+            if (activity != null) {
+                RemoteDesktop.set(activity, args.shown, args.fullscreen, args.used)
+                val (width, height) = RemoteDesktop.size(activity)
+                answer.put("width", width).put("height", height)
+            }
+            invoke.resolve(answer)
+        }
+    }
+
+    @Command
+    fun readClipboardText(invoke: Invoke) {
+        main.post {
+            val answer = JSObject()
+            RemoteDesktop.clipboardText(KeepAlive.currentActivity())?.let { answer.put("text", it) }
+            invoke.resolve(answer)
         }
     }
 

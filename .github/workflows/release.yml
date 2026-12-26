@@ -430,6 +430,15 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+      # CI runs the tests on Linux and Windows. How files are opened, made and
+      # put in place in a folder others can write in has macOS code of its own
+      # (inside/unix.rs), which this is the one place to run. Last, when what is
+      # released is out of the reach of test code; the release job needs this one.
+      - name: Test how files are written (macOS)
+        if: startsWith(matrix.os_name, 'macos')
+        working-directory: src-tauri
+        run: cargo test --locked --lib --target "$RUST_TARGET" -- inside:: atomic_transfer:: local_path:: transfers:: rdp_files::
+
   # Android: separate job because the setup (JDK 17 + Android SDK/NDK +
   # Android Rust targets) is wholly different from the desktop matrix.
   # Produces an unsigned universal release APK. It has no secrets: npm, Gradle

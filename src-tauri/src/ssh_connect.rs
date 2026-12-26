@@ -63,10 +63,22 @@ pub(crate) struct AlgorithmPolicy {
     /// MACs, `ssh-rsa` (SHA-1) host-key signatures and SHA-1 signatures with an
     /// RSA user key. Off unless the user turned it on for that server.
     pub legacy: bool,
+    /// The server's "Compress" setting. Off, `none` is all Solanum offers, so
+    /// a server cannot have its data go through zlib either.
+    pub compress: bool,
     /// Host-key types already trusted for this host and port. They go first,
     /// as OpenSSH does, so a server that still has the key on file is asked for
     /// it, and only a server that no longer has it shows a different type.
     pub known_key_types: Vec<String>,
+}
+
+impl AlgorithmPolicy {
+    /// A jump host's. Its connection carries only the target's, already
+    /// encrypted, which does not get smaller: never compressed, whatever the
+    /// jump host's own setting says.
+    pub(crate) fn of_hop(legacy: bool, known_key_types: Vec<String>) -> Self {
+        Self { legacy, compress: false, known_key_types }
+    }
 }
 
 /// ECDH on the NIST curves. russh's default list leaves them out, so a server
@@ -160,9 +172,12 @@ pub(crate) const MAX_CHANNELS: usize = 1024;
 /// curves right after curve25519, OpenSSH's order. The client's order decides
 /// what a negotiation settles on, not the server's. Only with `policy.legacy`
 /// are the SHA-1 key exchanges and MACs and `ssh-rsa` host keys added, and then
-/// last, so a server that offers anything better still gets it. Compression: delayed `zlib@openssh.com` (after login) or none;
-/// plain `zlib` would run the decompressor on the server's data before it has
-/// even proved its identity.
+/// last, so a server that offers anything better still gets it. Compression only
+/// with `policy.compress`: it costs a fast link most of its speed, and what it
+/// saves says something about the data. Then it is `zlib@openssh.com`, which
+/// starts after login, or at a key exchange the server begins during the login
+/// (russh starts it at every one but the first), so only once its host key was
+/// accepted; plain `zlib` would run the decompressor on its data before that.
 pub(crate) fn build_ssh_client_config_for(policy: &AlgorithmPolicy, kind: ConnectionKind) -> client::Config {
     let mut preferred = russh::Preferred::DEFAULT;
     let mut kex = preferred.kex.to_vec();
@@ -194,7 +209,11 @@ pub(crate) fn build_ssh_client_config_for(policy: &AlgorithmPolicy, kind: Connec
     }
     preferred.kex = std::borrow::Cow::Owned(kex);
     preferred.key = std::borrow::Cow::Owned(host_key_order(policy));
-    preferred.compression = std::borrow::Cow::Borrowed(&[russh::compression::ZLIB_LEGACY, russh::compression::NONE]);
+    preferred.compression = std::borrow::Cow::Borrowed(if policy.compress {
+        &[russh::compression::ZLIB_LEGACY, russh::compression::NONE]
+    } else {
+        &[russh::compression::NONE]
+    });
     // `client::Config` is non-exhaustive since russh 0.67.
     let mut config = client::Config::default();
     // SSH keepalive every 20s. The shorter interval matters because most
@@ -236,6 +255,14 @@ pub(crate) fn legacy_only_offer(e: &russh::Error) -> Option<Vec<String>> {
         }
         _ => None,
     }
+}
+
+/// Whether a negotiation failed because the server takes only compressed
+/// connections, so the message can point to the per-server setting. Not for a
+/// server that has nothing but `zlib` before login: the setting offers no such.
+pub(crate) fn takes_only_compressed(e: &russh::Error) -> bool {
+    matches!(e, russh::Error::NoCommonAlgo { kind: russh::AlgorithmKind::Compression, theirs, .. }
+        if theirs.iter().any(|n| n == russh::compression::ZLIB_LEGACY.as_ref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2890,6 +2917,7 @@ mod tests {
     #[test]
     fn the_offered_algorithms_are_pinned() {
         let names = |legacy: bool| {
+            // The legacy setting adds no compression, nor the other way round.
             let p = build_ssh_client_config(&AlgorithmPolicy { legacy, ..AlgorithmPolicy::default() }).preferred;
             (
                 p.kex.iter().map(|k| k.as_ref().to_string()).collect::<Vec<_>>(),
@@ -2918,7 +2946,7 @@ mod tests {
         let ciphers = ["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr", "aes128-ctr"];
         let macs = ["hmac-sha2-512-etm@openssh.com", "hmac-sha2-256-etm@openssh.com", "hmac-sha2-512", "hmac-sha2-256"];
         let keys = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "rsa-sha2-512", "rsa-sha2-256"];
-        let compression = ["zlib@openssh.com", "none"];
+        let compression = ["none"];
         let (k, c, m, h, z) = names(false);
         assert_eq!(k, kex);
         assert_eq!(c, ciphers);
@@ -2931,6 +2959,10 @@ mod tests {
         assert_eq!(m, [&macs[..], &["hmac-sha1-etm@openssh.com", "hmac-sha1"]].concat(), "legacy: SHA-1 MACs last");
         assert_eq!(h, [&keys[..], &["ssh-rsa"]].concat(), "legacy: SHA-1 RSA host keys last");
         assert_eq!(z, compression);
+        // The setting: compression after login, for a server that has it.
+        let compressed = build_ssh_client_config(&AlgorithmPolicy { compress: true, ..AlgorithmPolicy::default() }).preferred;
+        assert_eq!(compressed.compression.iter().map(|c| c.as_ref()).collect::<Vec<_>>(), ["zlib@openssh.com", "none"]);
+        assert!(!compressed.kex.iter().any(|k| k.as_ref().ends_with("-sha1")));
 
         for (kind, window) in [(ConnectionKind::Shared, SHARED_WINDOW), (ConnectionKind::Sftp, WIDE_WINDOW), (ConnectionKind::JumpHop, WIDE_WINDOW)] {
             let config = build_ssh_client_config_for(&AlgorithmPolicy::default(), kind);

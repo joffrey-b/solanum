@@ -1,5 +1,4 @@
-//! The sound of an RDP session (schema 10's `rdp_sound`, on by default;
-//! desktop only).
+//! The sound of an RDP session (schema 10's `rdp_sound`, on by default).
 //!
 //! Solanum offers the server plain 16-bit PCM only (48 and 44.1 kHz, stereo
 //! and mono), so nothing is decoded here: each block goes to the window as it

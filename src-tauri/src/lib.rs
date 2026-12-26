@@ -8,7 +8,7 @@ use rusqlite::{ffi, Connection, MAIN_DB};
 use rusqlite::serialize::OwnedData;
 use std::ptr::NonNull;
 use std::sync::Mutex as StdMutex;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::fs;
 use tauri::Manager;
 use serde_json::json;
@@ -45,22 +45,24 @@ mod terminal_io;
 mod local_shell;
 // Serial consoles: desktop only (Android has no serial ports an app may open).
 mod serial;
-// RDP sessions: desktop only for now.
 mod rdp;
-#[cfg(not(target_os = "android"))]
 mod rdp_clipboard;
-#[cfg(not(target_os = "android"))]
 mod rdp_sound;
-#[cfg(not(target_os = "android"))]
+// Android shares no folder and no files (`RdpSettings::for_device`), so most
+// of these two is unused there.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod rdp_drive;
-#[cfg(not(target_os = "android"))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod rdp_files;
 mod local_path;
+mod file_id;
+mod inside;
 // Android opens no files and starts no local shell, so most of it is unused there.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod open_guard;
 mod atomic_transfer;
 mod sftp_list;
+mod transfers;
 // Android starts no local programs, so most of it is unused there.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod child_env;
@@ -131,7 +133,7 @@ pub(crate) mod alloc_count {
 static COUNTING_ALLOCATOR: alloc_count::Counting = alloc_count::Counting;
 
 use ssh_manager::SshState;
-use local_path::{guard_local_path, LocalAccess};
+use local_path::guard_local_path;
 // The mirror's remote walk uses the same name check as downloads.
 pub(crate) use local_path::is_safe_dir_entry_name;
 use monitor::{MonitorMap, SharedSettings};
@@ -668,29 +670,17 @@ fn vault_image_too_large() -> String {
 
 /// Create a file that only its owner can read or write (0600 on Unix; elsewhere the parent folder's
 /// per-user permissions apply). Vaults are encrypted, but there is no reason for other local users
-/// to be able to copy one and guess passwords offline. With `create_new` it fails, atomically,
-/// if the path already exists (a symlink counts), so it can never clobber or follow anything.
-fn create_private_file(path: &std::path::Path, create_new: bool) -> std::io::Result<fs::File> {
+/// to be able to copy one and guess passwords offline. It fails, atomically, if the path already
+/// exists (a symlink counts), so it can never clobber or follow anything.
+fn create_private_file(path: &std::path::Path) -> std::io::Result<fs::File> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(path)?;
-    #[cfg(unix)]
-    {
-        // `mode` only applies to files this call creates: tighten a leftover from an older build too.
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
+    opts.open(path)
 }
 
 /// The profiles folder, created (and kept owner-only on Unix) if it doesn't exist yet.
@@ -710,7 +700,7 @@ fn ensure_profiles_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// written file is removed again so a failed import never leaves a broken profile in the picker.
 fn write_new_profile_file(dst: &std::path::Path, bytes: &[u8], name: &str) -> Result<(), String> {
     use std::io::Write;
-    let mut f = create_private_file(dst, true).map_err(|e| {
+    let mut f = create_private_file(dst).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             format!("Profile '{}' already exists", name)
         } else {
@@ -802,7 +792,7 @@ fn write_file_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), Str
     use std::io::Write as _;
     let tmp_path = sidecar_path(path, &format!("{:016x}.tmp", rand::thread_rng().gen::<u64>()));
     let written = (|| {
-        let mut f = create_private_file(&tmp_path, true)
+        let mut f = create_private_file(&tmp_path)
             .map_err(|e| format!("[FILE] VAULT_TMP_CREATE_FAILED at {:?}: {}", tmp_path, e))?;
         f.write_all(bytes)
             .map_err(|e| format!("[FILE] VAULT_TMP_WRITE_FAILED at {:?}: {}", tmp_path, e))?;
@@ -865,8 +855,9 @@ fn sweep_stale_temp_files(vault_path: &std::path::Path) {
 /// clipboard, performance and scale settings (`SCHEMA_8_TO_9`); 10 adds RDP's
 /// files in the clipboard, sound and shared folder (`SCHEMA_9_TO_10`); 11
 /// adds RDP's number of monitors (`SCHEMA_10_TO_11`), all four in 1.1.0; 12
-/// adds RDP's keyboard layout (`SCHEMA_11_TO_12`).
-const SCHEMA_VERSION: i64 = 12;
+/// adds RDP's keyboard layout (`SCHEMA_11_TO_12`, 1.1.2); 13 adds a server's
+/// compression setting (`SCHEMA_12_TO_13`).
+const SCHEMA_VERSION: i64 = 13;
 
 /// The oldest schema `migrate_vault` upgrades: the one 1.0.0 shipped.
 const FIRST_MIGRATED_SCHEMA: i64 = 6;
@@ -919,6 +910,11 @@ const SCHEMA_10_TO_11: &str = "ALTER TABLE servers ADD COLUMN rdp_monitors INTEG
 /// CHECK constraint: `save_server` validates (`rdp::KEYBOARD_LAYOUTS`).
 const SCHEMA_11_TO_12: &str = "ALTER TABLE servers ADD COLUMN rdp_keyboard_layout INTEGER NOT NULL DEFAULT 0;";
 
+/// Schema 12 (1.1.2 to 1.1.4) to 13: whether an SSH server's connections are
+/// compressed (`ssh_connect::AlgorithmPolicy`). Off for every server: until
+/// then nearly all were, which costs a fast link most of its speed.
+const SCHEMA_12_TO_13: &str = "ALTER TABLE servers ADD COLUMN compression INTEGER NOT NULL DEFAULT 0;";
+
 /// The in-memory database that holds a decrypted vault. EVERY vault connection
 /// must come from here.
 ///
@@ -962,6 +958,8 @@ fn open_vault_memory_db() -> Result<Connection, String> {
 /// columns (`serial.rs`), an RDP server its desktop size and NLA setting in
 /// the `rdp_*` ones (`rdp.rs`), in the same order and with the same defaults
 /// as `SCHEMA_6_TO_7` to `SCHEMA_11_TO_12` add them.
+/// `servers.compression` (schema 13) is the per-server opt-in for compressed
+/// SSH connections (`ssh_connect::AlgorithmPolicy`).
 ///
 /// References and what deleting the referenced row does (schema 4 and 5):
 /// - `folders.parent_id`, `servers.folder_id`: CASCADE — a folder takes its
@@ -985,7 +983,7 @@ fn create_vault_schema(conn: &Connection) -> Result<(), String> {
         "CREATE TABLE folders (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, color TEXT, pinned_at INTEGER);
          CREATE TABLE ssh_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, public_key TEXT, private_key TEXT, passphrase TEXT);
          CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, auth_type TEXT, username TEXT, password TEXT, key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL);
-         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none', rdp_width INTEGER NOT NULL DEFAULT 0, rdp_height INTEGER NOT NULL DEFAULT 0, rdp_nla INTEGER NOT NULL DEFAULT 1, rdp_clipboard INTEGER NOT NULL DEFAULT 1, rdp_performance TEXT NOT NULL DEFAULT 'balanced', rdp_hidpi INTEGER NOT NULL DEFAULT 1, rdp_files INTEGER NOT NULL DEFAULT 1, rdp_sound INTEGER NOT NULL DEFAULT 1, rdp_drive TEXT NOT NULL DEFAULT '', rdp_drive_writable INTEGER NOT NULL DEFAULT 0, rdp_monitors INTEGER NOT NULL DEFAULT 1, rdp_keyboard_layout INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE servers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, host TEXT, port INTEGER, username TEXT, password TEXT, credential_id INTEGER REFERENCES credentials(id) ON DELETE SET NULL, folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE, proxy_type TEXT DEFAULT 'none', proxy_host TEXT, proxy_port INTEGER, tunnels TEXT, auth_type TEXT DEFAULT 'vault', key_id INTEGER REFERENCES ssh_keys(id) ON DELETE SET NULL, autostart INTEGER NOT NULL DEFAULT 0, mirrors TEXT NOT NULL DEFAULT '[]', color TEXT, notes TEXT NOT NULL DEFAULT '', run_on_connect TEXT NOT NULL DEFAULT '', jump_host_id INTEGER REFERENCES servers(id) ON DELETE NO ACTION, position INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, legacy_algorithms INTEGER NOT NULL DEFAULT 0, terminal_only INTEGER NOT NULL DEFAULT 0, connection_type TEXT NOT NULL DEFAULT 'ssh', serial_port TEXT NOT NULL DEFAULT '', serial_baud INTEGER NOT NULL DEFAULT 9600, serial_data_bits INTEGER NOT NULL DEFAULT 8, serial_parity TEXT NOT NULL DEFAULT 'none', serial_stop_bits INTEGER NOT NULL DEFAULT 1, serial_flow TEXT NOT NULL DEFAULT 'none', rdp_width INTEGER NOT NULL DEFAULT 0, rdp_height INTEGER NOT NULL DEFAULT 0, rdp_nla INTEGER NOT NULL DEFAULT 1, rdp_clipboard INTEGER NOT NULL DEFAULT 1, rdp_performance TEXT NOT NULL DEFAULT 'balanced', rdp_hidpi INTEGER NOT NULL DEFAULT 1, rdp_files INTEGER NOT NULL DEFAULT 1, rdp_sound INTEGER NOT NULL DEFAULT 1, rdp_drive TEXT NOT NULL DEFAULT '', rdp_drive_writable INTEGER NOT NULL DEFAULT 0, rdp_monitors INTEGER NOT NULL DEFAULT 1, rdp_keyboard_layout INTEGER NOT NULL DEFAULT 0, compression INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE commands (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT);
          CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, body TEXT);
          CREATE TABLE snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, trigger_text TEXT NOT NULL UNIQUE, expansion_text TEXT NOT NULL);
@@ -1039,6 +1037,7 @@ fn migrate_vault(conn: &Connection) -> Result<(), String> {
             9 => SCHEMA_9_TO_10,
             10 => SCHEMA_10_TO_11,
             11 => SCHEMA_11_TO_12,
+            12 => SCHEMA_12_TO_13,
             _ => return Err(format!("[DATABASE] MIGRATION_FAILED: no upgrade from schema v{from}.")),
         };
         tx.execute_batch(step).map_err(|e| failed(from, e))?;
@@ -1280,12 +1279,26 @@ mod vault_schema_tests {
         assert!(err.contains("SCHEMA_AHEAD_OF_BINARY"), "{err}");
     }
 
-    /// A vault with schema 11 (1.1.0, 1.1.1): a new vault without the column
-    /// schema 12 added, with an RDP server of two monitors in it.
+    /// A vault with schema 12 (1.1.2 to 1.1.4): a new vault without the column
+    /// schema 13 added, with an SSH server that allows legacy algorithms in it.
+    fn schema12_vault_conn() -> Connection {
+        let conn = fresh_vault_conn();
+        conn.execute_batch(
+            "ALTER TABLE servers DROP COLUMN compression;
+             INSERT INTO servers (name, host, port, auth_type, username, password, legacy_algorithms) VALUES ('switch', 'sw1', 22, 'custom_pass', 'admin', 'p', 1);
+             UPDATE schema_meta SET value='12' WHERE key='schema_version';",
+        )
+        .unwrap();
+        conn
+    }
+
+    /// A vault with schema 11 (1.1.0, 1.1.1): a new vault without the columns
+    /// schemas 12 and 13 added, with an RDP server of two monitors in it.
     fn schema11_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_monitors, rdp_sound) VALUES ('xrdp', 'mint', 3389, 'custom_pass', 'u', 'p', 'rdp', 2, 0);
              UPDATE schema_meta SET value='11' WHERE key='schema_version';",
         )
@@ -1298,7 +1311,8 @@ mod vault_schema_tests {
     fn schema10_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              ALTER TABLE servers DROP COLUMN rdp_monitors;
              INSERT INTO servers (name, host, port, auth_type, username, password, connection_type, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable) VALUES ('desktop', 'win', 3389, 'custom_pass', 'u', 'p', 'rdp', 0, 1, '/srv/share', 1);
              UPDATE schema_meta SET value='10' WHERE key='schema_version';",
@@ -1312,7 +1326,8 @@ mod vault_schema_tests {
     fn schema9_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
@@ -1330,7 +1345,8 @@ mod vault_schema_tests {
     fn schema8_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
@@ -1351,7 +1367,8 @@ mod vault_schema_tests {
     fn schema7_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
@@ -1375,7 +1392,8 @@ mod vault_schema_tests {
     fn schema6_vault_conn() -> Connection {
         let conn = fresh_vault_conn();
         conn.execute_batch(
-            "ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
+            "ALTER TABLE servers DROP COLUMN compression;
+             ALTER TABLE servers DROP COLUMN rdp_keyboard_layout;
              ALTER TABLE servers DROP COLUMN rdp_monitors;
              ALTER TABLE servers DROP COLUMN rdp_drive_writable;
              ALTER TABLE servers DROP COLUMN rdp_drive;
@@ -1546,9 +1564,25 @@ mod vault_schema_tests {
         assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
     }
 
+    /// A schema 12 vault (1.1.2 to 1.1.4) is upgraded to 13: no server is
+    /// compressed until its setting says so, and its other setting stays.
+    #[test]
+    fn a_schema12_vault_is_upgraded_with_its_content_intact() {
+        let key = [0x69u8; 32];
+        let mut old = schema12_vault_conn();
+        assert_eq!(stored_version(&old), 12);
+        let loaded = load_vault(&seal(&mut old, &key, &[14u8; SALT_LEN]), &key).unwrap();
+        assert_eq!(stored_version(&loaded), SCHEMA_VERSION);
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM servers WHERE compression <> 0"), 0);
+        let id: i32 = loaded.query_row("SELECT id FROM servers WHERE name='switch'", [], |r| r.get(0)).unwrap();
+        let policy = server_policy(&loaded, id, Vec::new()).unwrap();
+        assert!(policy.legacy && !policy.compress, "{policy:?}");
+        assert_eq!(count(&loaded, "SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+    }
+
     #[test]
     fn an_upgraded_vault_has_exactly_the_shape_of_a_new_one() {
-        for upgraded in [schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn(), schema9_vault_conn(), schema10_vault_conn(), schema11_vault_conn()] {
+        for upgraded in [schema6_vault_conn(), schema7_vault_conn(), schema8_vault_conn(), schema9_vault_conn(), schema10_vault_conn(), schema11_vault_conn(), schema12_vault_conn()] {
             migrate_vault(&upgraded).unwrap();
             assert_eq!(shape(&upgraded), shape(&fresh_vault_conn()));
             assert_eq!(stored_version(&upgraded), SCHEMA_VERSION);
@@ -2641,11 +2675,17 @@ mod vault_integrity_tests {
     #[test]
     fn the_monitor_resolver_includes_the_jump_host_and_refuses_deleted_logins() {
         let conn = vault();
+        // Both ask to be compressed; the jump host carries what is already
+        // encrypted, and is not.
+        conn.execute("UPDATE servers SET compression = 1 WHERE id IN (1, 2)", []).unwrap();
         let db1 = resolve_node_auth_for_monitor(&conn, 2).unwrap();
+        assert!(db1.policy.compress && !db1.policy.legacy);
         assert_eq!((db1.host.as_str(), db1.username.as_str(), db1.private_key.as_deref()), ("192.0.2.2", "ops", Some("KEY-1")));
         let hop = db1.jump.expect("through the bastion");
         assert_eq!((hop.host.as_str(), hop.private_key.as_deref(), hop.username.as_str()), ("192.0.2.1", Some("KEY-1"), "root"));
         assert!(hop.jump.is_none(), "single hop");
+        assert!(!hop.policy.compress && !hop.policy.legacy);
+        assert!(resolve_node_auth_for_monitor(&conn, 1).unwrap().policy.compress, "opened as a server itself");
         assert!(resolve_node_auth_for_monitor(&conn, 4).unwrap().jump.is_none());
 
         conn.execute("UPDATE servers SET key_id = NULL WHERE id = 1", []).unwrap();
@@ -2801,17 +2841,24 @@ mod profile_boundary_tests {
         assert!(!ssh.epoch().closing());
     }
 
-    /// A-008: `local_path_is_dir` answers only through the guard, as every
-    /// other local command does.
-    #[test]
-    fn local_path_is_dir_goes_through_the_guard() {
-        #[cfg(target_os = "linux")]
-        assert!(local_path_is_dir_inner("/proc/self/environ").is_err(), "/proc is answered");
+    /// The folder's path in a listing, and those of what is in it, are what the
+    /// commands that act go by: as `inside::reach` takes them.
+    #[tokio::test]
+    async fn a_listing_says_where_the_folder_really_is() {
         let dir = scratch_dir();
-        let file = dir.join("f.txt");
-        fs::write(&file, b"x").unwrap();
-        assert_eq!(local_path_is_dir_inner(&file.to_string_lossy()), Ok(false));
-        assert_eq!(local_path_is_dir_inner(&dir.to_string_lossy()), Ok(true));
+        fs::create_dir(dir.join("real")).unwrap();
+        fs::write(dir.join("real").join("f.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+        let given = dir.join(if cfg!(unix) { "link" } else { "real" });
+        let listed = local_list_dir(given.to_string_lossy().into_owned()).await.unwrap();
+        let folder = inside::reach(Path::new(&listed.path)).expect("its path is a real one");
+        assert_eq!(folder.look(std::ffi::OsStr::new("f.txt")).unwrap().len, 1);
+        let [file] = &listed.entries[..] else { panic!("one file") };
+        assert_eq!(Path::new(&file.path), Path::new(&listed.path).join("f.txt"));
+        assert!(!listed.path.starts_with(r"\\?\"), "{}", listed.path);
+        assert_eq!(local_resolve(file.path.clone()).await.unwrap().path, file.path);
+        assert!(local_list_dir(file.path.clone()).await.is_err());
         let _ = fs::remove_dir_all(dir);
     }
 }
@@ -3066,6 +3113,8 @@ mod teardown_tests {
         ssh.channel_gates.lock().unwrap().insert("session-1".into(), Arc::new(ssh_connect::ChannelGate::new(true)));
         let before = ssh.epoch();
         assert!(before.current() && !before.closing());
+        let preview = || mirror::Preview { spec: Default::default(), seen: Default::default() };
+        keep_mirror_preview(&ssh, &before, "session-1", 1, "p1", preview()).await.unwrap();
 
         let finishing = teardown_profile(&db, &ssh, &monitors, &mirrors, &settings, live_edit::StopReason::ProfileClosed).await;
         assert!(finishing.is_empty(), "no live edits were open");
@@ -3093,6 +3142,11 @@ mod teardown_tests {
         assert!(terminal_input.recv().await.is_none(), "terminals end");
         assert_eq!(prompt_answer.await, Ok(false), "a waiting host-key prompt is refused");
         assert!(ssh.transfer_cancels.lock().await.is_empty());
+        assert!(ssh.mirror_previews.take("session-1", 1, "p1").is_err(), "a preview names this profile's files");
+        // Its session id and generation can both come back in the next profile.
+        ssh.session_generation.lock().await.insert("session-1".into(), 1);
+        assert!(keep_mirror_preview(&ssh, &before, "session-1", 1, "p2", preview()).await.is_err(), "nor is one kept that ends after it");
+        assert!(ssh.mirror_previews.take("session-1", 1, "p2").is_err());
         assert!(ssh.terminal_txs.lock().await.is_empty());
         assert!(ssh.connections.lock().await.is_empty());
         assert!(ssh.fp_txs.lock().await.is_empty());
@@ -3140,6 +3194,39 @@ mod teardown_tests {
         ssh.next_epoch();
         assert!(stop_mirror_started_too_late(&ssh.session_generation, &mirrors, "s1", 5, &epoch, "locked").await);
         assert!(locked.load(Ordering::SeqCst) && !mirrors.lock().await.contains_key("locked"));
+    }
+
+    /// A preview is good for one start, on the connection it was made on.
+    #[tokio::test]
+    async fn a_mirror_starts_once_and_only_from_its_own_preview() {
+        let ssh = SshState::new();
+        let epoch = ssh.epoch();
+        let preview = |remote: &str| mirror::Preview {
+            spec: mirror::MirrorSpec { remote: remote.into(), ..Default::default() },
+            seen: Default::default(),
+        };
+        ssh.session_generation.lock().await.insert("s1".into(), 4);
+        keep_mirror_preview(&ssh, &epoch, "s1", 4, "p1", preview("/one")).await.unwrap();
+        for (session, generation, id) in [("s1", 4, "other"), ("s2", 4, "p1"), ("s1", 5, "p1")] {
+            assert_eq!(ssh.mirror_previews.take(session, generation, id).unwrap_err(), mirror::NO_PREVIEW, "{session} {generation} {id}");
+        }
+        assert_eq!(ssh.mirror_previews.take("s1", 4, "p1").unwrap().spec.remote, "/one", "a refusal leaves it for its own start");
+        assert!(ssh.mirror_previews.take("s1", 4, "p1").is_err(), "once");
+
+        // The newest one alone.
+        for (id, remote) in [("p2", "/two"), ("p3", "/three")] {
+            keep_mirror_preview(&ssh, &epoch, "s1", 4, id, preview(remote)).await.unwrap();
+        }
+        assert!(ssh.mirror_previews.take("s1", 4, "p2").is_err());
+        // Reconnected while the folders were compared: not kept, and the one
+        // before stays.
+        ssh.session_generation.lock().await.insert("s1".into(), 5);
+        assert!(keep_mirror_preview(&ssh, &epoch, "s1", 4, "p4", preview("/four")).await.is_err());
+        assert_eq!(ssh.mirror_previews.take("s1", 4, "p3").unwrap().spec.remote, "/three");
+        // Locked meanwhile.
+        ssh.next_epoch();
+        assert!(keep_mirror_preview(&ssh, &epoch, "s1", 5, "p5", preview("/five")).await.is_err());
+        assert!(ssh.mirror_previews.take("s1", 5, "p5").is_err());
     }
 
     /// A mirror whose worker ignores the stop is aborted after the bound.
@@ -3351,6 +3438,8 @@ mod fixture_vault_tests {
     const FIXTURE_V11_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema11.solanum");
     /// Schema 12: RDP's keyboard layout.
     const FIXTURE_V12_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema12.solanum");
+    /// Schema 13: a server's compression setting.
+    const FIXTURE_V13_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vault-v2-schema13.solanum");
     const FIXTURE_PASSWORD: &str = "solanum-fixture-password";
 
     /// Opens a committed fixture through the real unlock path, on a copy (it
@@ -3433,6 +3522,12 @@ mod fixture_vault_tests {
         conn.execute_batch(
             "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,connection_type,rdp_nla,rdp_keyboard_layout) \
              VALUES (10,'fixture-xrdp','192.0.2.100',3389,'custom_pass','erin','fixture-password-7',6,'rdp',0,1036);",
+        )
+        .unwrap();
+        // Schema 13: an SSH server over a slow link, compressed.
+        conn.execute_batch(
+            "INSERT INTO servers(id,name,host,port,auth_type,username,password,position,compression) \
+             VALUES (11,'fixture-satellite','192.0.2.110',22,'custom_pass','frank','fixture-password-8',7,1);",
         )
         .unwrap();
     }
@@ -3581,6 +3676,20 @@ mod fixture_vault_tests {
         assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
         assert_eq!(one("SELECT COUNT(*) FROM servers"), 10);
         assert_eq!(rdp::settings_of_server(&conn, 10).unwrap(), rdp::RdpSettings { nla: false, keyboard_layout: 0x040C, ..rdp::RdpSettings::default() });
+        assert_eq!(one("SELECT COUNT(*) FROM servers WHERE compression = 0"), 10, "upgraded: schema 13's default");
+    }
+
+    /// The schema 13 file: a compressed server stays one, alone.
+    #[test]
+    fn the_schema13_fixture_vault_opens() {
+        let (conn, _vault) = open_committed_fixture(FIXTURE_V13_PATH);
+        let one = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'"), SCHEMA_VERSION);
+        assert_eq!(one("SELECT COUNT(*) FROM servers"), 11);
+        assert_eq!(one("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(one("SELECT id FROM servers WHERE compression = 1"), 11);
+        let policy = server_policy(&conn, 11, Vec::new()).unwrap();
+        assert!(policy.compress && !policy.legacy, "{policy:?}");
     }
 }
 
@@ -3656,6 +3765,8 @@ async fn close_profile(
     teardown_profile(&state, &ssh, &monitor_map, &mirrors, &settings, live_edit::StopReason::ProfileClosed).await;
     // RDP monitor windows cannot close themselves (D-006).
     rdp::close_monitor_windows(&app, None);
+    #[cfg(target_os = "android")]
+    android::release_screen(&app);
     Ok(())
 }
 
@@ -3726,6 +3837,8 @@ async fn teardown_profile(
     // its `docker logs -f`, which a closed connection would leave running.
     ssh.docker_streams.stop_all().await;
     mirror::stop_all_within(mirrors, MIRROR_STOP_TIMEOUT).await;
+    // It names this profile's files, and session ids start again in the next.
+    ssh.mirror_previews.clear();
     tunnel::stop_all(&ssh.tunnels).await;
 
     // Transfers stop at their next chunk.
@@ -3859,8 +3972,9 @@ async fn export_profile(
             None => return Ok(None),
         };
 
-        fs::copy(&src, &dst)
-            .map_err(|e| format!("[FILE] EXPORT_COPY_FAILED to {:?}: {}", dst, e))?;
+        let failed = |e: String| format!("[FILE] EXPORT_COPY_FAILED to {:?}: {}", dst, e);
+        let mut profile = tokio::fs::File::open(&src).await.map_err(|e| failed(e.to_string()))?;
+        atomic_transfer::save_as(&dst, &mut profile, true).await.map_err(failed)?;
         Ok(Some(dst.to_string_lossy().to_string()))
     }
 }
@@ -3916,7 +4030,9 @@ async fn save_terminal_text(default_name: String, content: String) -> Result<Opt
             None => return Ok(None),
         };
 
-        fs::write(&dst, content).map_err(|e| format!("[FILE] SAVE_TERMINAL_OUTPUT_FAILED to {:?}: {}", dst, e))?;
+        atomic_transfer::save_as(&dst, &mut content.as_bytes(), false)
+            .await
+            .map_err(|e| format!("[FILE] SAVE_TERMINAL_OUTPUT_FAILED to {:?}: {}", dst, e))?;
         Ok(Some(dst.to_string_lossy().to_string()))
     }
 }
@@ -4045,7 +4161,7 @@ fn read_import_source(path: &std::path::Path) -> Result<Vec<u8>, String> {
     if !path.exists() {
         return Err("Source file no longer exists.".into());
     }
-    let src = local_path::guard_local_path(path, local_path::LocalAccess::Read)?;
+    let src = local_path::guard_local_path(path)?;
     if !fs::metadata(&src).map(|m| m.is_file()).unwrap_or(false) {
         return Err("[FILE] IMPORT_NOT_A_FILE: Only a profile file can be imported.".into());
     }
@@ -4650,6 +4766,8 @@ struct ServerSave {
     #[serde(default)]
     legacy_algorithms: bool,
     #[serde(default)]
+    compression: bool,
+    #[serde(default)]
     terminal_only: bool,
     /// `ssh` (the default), `serial` (schema 7) or `rdp` (schema 8).
     #[serde(default = "default_connection_type")]
@@ -4712,6 +4830,7 @@ struct ServerRowValues<'a> {
     credential_id: Option<i32>,
     jump_host_id: Option<i32>,
     legacy_algorithms: bool,
+    compression: bool,
     terminal_only: bool,
     connection_type: &'static str,
     serial: serial::SerialSettings,
@@ -4783,6 +4902,7 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
                 credential_id: None,
                 jump_host_id: None,
                 legacy_algorithms: false,
+                compression: false,
                 terminal_only: false,
                 connection_type: "serial",
                 serial: settings,
@@ -4847,6 +4967,7 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
                 credential_id,
                 jump_host_id: s.jump_host_id,
                 legacy_algorithms: false,
+                compression: false,
                 terminal_only: false,
                 connection_type: "rdp",
                 serial: unused_serial_settings(),
@@ -4888,6 +5009,7 @@ fn server_row_values<'a>(conn: &Connection, s: &'a ServerSave, listed: &[String]
                 credential_id,
                 jump_host_id: s.jump_host_id,
                 legacy_algorithms: s.legacy_algorithms,
+                compression: s.compression,
                 terminal_only: s.terminal_only,
                 connection_type: "ssh",
                 serial: unused_serial_settings(),
@@ -4913,8 +5035,8 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
     let saved = match s.id {
         None => {
             tx.execute(
-                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout],
+                "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout, compression) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout, v.compression],
             ).map_err(server_write_error)?;
             let new_id = tx.last_insert_rowid();
             // Append to the bottom of its folder's manual order: one past the
@@ -4942,8 +5064,8 @@ fn write_server_row(conn: &Connection, s: &ServerSave, listed: &[String]) -> Res
             // A serial server keeps no password (`v.connection_type`).
             let password_sql = if s.preserve_password && v.connection_type != "serial" && v.auth_type == "custom_pass" { "COALESCE(?5, password)" } else { "?5" };
             tx.execute(
-                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28, rdp_width=?29, rdp_height=?30, rdp_nla=?31, rdp_clipboard=?32, rdp_performance=?33, rdp_hidpi=?34, rdp_files=?35, rdp_sound=?36, rdp_drive=?37, rdp_drive_writable=?38, rdp_monitors=?39, rdp_keyboard_layout=?40 WHERE id=?41"),
-                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout, id],
+                &format!("UPDATE servers SET name=?1, host=?2, port=?3, username=?4, password={password_sql}, credential_id=?6, folder_id=?7, proxy_type=?8, proxy_host=?9, proxy_port=?10, tunnels=?11, auth_type=?12, key_id=?13, autostart=?14, mirrors=?15, color=?16, notes=?17, run_on_connect=?18, jump_host_id=?19, legacy_algorithms=?20, terminal_only=?21, connection_type=?22, serial_port=?23, serial_baud=?24, serial_data_bits=?25, serial_parity=?26, serial_stop_bits=?27, serial_flow=?28, rdp_width=?29, rdp_height=?30, rdp_nla=?31, rdp_clipboard=?32, rdp_performance=?33, rdp_hidpi=?34, rdp_files=?35, rdp_sound=?36, rdp_drive=?37, rdp_drive_writable=?38, rdp_monitors=?39, rdp_keyboard_layout=?40, compression=?41 WHERE id=?42"),
+                rusqlite::params![s.name, v.host, v.port, db_username, db_password, db_credential_id, s.folder_id, v.proxy_type, v.proxy_host, proxy_port, tunnels_json, v.auth_type, db_key_id, autostart_i, mirrors_json, s.color, s.notes, s.run_on_connect, v.jump_host_id, v.legacy_algorithms, v.terminal_only, v.connection_type, sp.port, sp.baud, sp.data_bits, sp.parity.as_str(), sp.stop_bits, sp.flow.as_str(), rp.width, rp.height, rp.nla, rp.clipboard, rp.performance.as_str(), rp.hidpi, rp.files, rp.sound, rp.drive, rp.drive_writable, rp.monitors, rp.keyboard_layout, v.compression, id],
             ).map_err(server_write_error)?;
             // Folder changed → re-append to the bottom of the destination
             // folder's manual order, or the row keeps its stale rank from the
@@ -5045,6 +5167,7 @@ mod server_save_tests {
             run_on_connect: String::new(),
             jump_host_id: None,
             legacy_algorithms: false,
+            compression: false,
             terminal_only: false,
             connection_type: "ssh".into(),
             serial: None,
@@ -5098,6 +5221,49 @@ mod server_save_tests {
         n.terminal_only = false;
         write_server_row(&conn, &n, &[]).unwrap();
         assert!(!read(id));
+    }
+
+    /// As `terminal_only`; and it is this server's policy, not the other
+    /// setting's, that it changes. A serial or RDP server has none.
+    #[test]
+    fn compression_is_written_edited_cloned_and_listed() {
+        let conn = vault();
+        let policy = |id: i64| {
+            let p = server_policy(&conn, id as i32, vec!["ssh-ed25519".into()]).unwrap();
+            assert_eq!(p.known_key_types, ["ssh-ed25519"]);
+            (p.legacy, p.compress)
+        };
+        let listed = |id: i64| servers_of(&conn).unwrap().into_iter().find(|s| s["id"] == id).unwrap()["compression"].clone();
+        let mut n = node("satellite");
+        n.compression = true;
+        let (id, _) = write_server_row(&conn, &n, &[]).unwrap();
+        assert_eq!((policy(id), listed(id)), ((false, true), json!(true)));
+        let copy = clone_server_row(&conn, id as i32).unwrap();
+        assert_eq!((policy(copy), listed(copy)), ((false, true), json!(true)), "a copy keeps it");
+        n.id = Some(id as i32);
+        n.name = "renamed".into();
+        write_server_row(&conn, &n, &[]).unwrap();
+        assert_eq!(policy(id), (false, true), "an edit of something else keeps it");
+        (n.compression, n.legacy_algorithms) = (false, true);
+        write_server_row(&conn, &n, &[]).unwrap();
+        assert_eq!((policy(id), listed(id)), ((true, false), json!(false)));
+        let (plain, _) = write_server_row(&conn, &node("linux"), &[]).unwrap();
+        assert_eq!((policy(plain), listed(plain)), ((false, false), json!(false)), "off by default");
+        assert!(server_policy(&conn, 9999, Vec::new()).is_err(), "no such server");
+
+        // Neither one saved as new nor an SSH server turned into one keeps it.
+        for mut other in [serial_node("console", "COM3"), rdp_node("desktop")] {
+            other.compression = true;
+            let (id, _) = write_server_row(&conn, &other, &[]).unwrap();
+            assert_eq!(policy(id), (false, false), "{}", other.name);
+            n.id = None;
+            n.compression = true;
+            let (id, _) = write_server_row(&conn, &n, &[]).unwrap();
+            assert_eq!(policy(id), (true, true));
+            other.id = Some(id as i32);
+            write_server_row(&conn, &other, &[]).unwrap();
+            assert_eq!(policy(id), (false, false), "{} was an SSH server", other.name);
+        }
     }
 
     /// A clone copies every column of the server but the few it must not: a
@@ -5227,10 +5393,10 @@ mod server_save_tests {
             "preservePassword": true, "credentialId": null, "folderId": null, "proxyType": "none",
             "proxyHost": "", "proxyPort": 1080, "tunnels": [], "authType": "custom_pass", "keyId": null,
             "autostart": true, "mirrors": [], "color": null, "notes": "n", "runOnConnect": "r",
-            "jumpHostId": 3, "legacyAlgorithms": true, "terminalOnly": true
+            "jumpHostId": 3, "legacyAlgorithms": true, "compression": true, "terminalOnly": true
         }))
         .unwrap();
-        assert!(n.preserve_password && n.autostart && n.legacy_algorithms && n.terminal_only);
+        assert!(n.preserve_password && n.autostart && n.legacy_algorithms && n.compression && n.terminal_only);
         assert_eq!((n.run_on_connect.as_str(), n.jump_host_id), ("r", Some(3)));
         assert_eq!((n.connection_type.as_str(), n.serial.is_none()), ("ssh", true), "an older window's request is SSH");
     }
@@ -5696,8 +5862,8 @@ async fn clone_server(state: tauri::State<'_, DbState>, id: i32) -> Result<i64, 
 /// The row behind `clone_server`.
 fn clone_server_row(conn: &Connection, id: i32) -> Result<i64, String> {
     let affected = conn.execute(
-        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout)
-         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout
+        "INSERT INTO servers (name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout, compression)
+         SELECT name || ' (copy)', host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, 0, mirrors, color, notes, run_on_connect, jump_host_id, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout, compression
          FROM servers WHERE id = ?1",
         rusqlite::params![id],
     ).map_err(|e| format!("[DATABASE] SERVER_CLONE_FAILED: {}", e))?;
@@ -5752,7 +5918,11 @@ async fn delete_server(
 #[tauri::command]
 async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json::Value>, String> {
     let conn_guard = state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
-    let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+    servers_of(conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?)
+}
+
+/// The rows behind `get_servers`.
+fn servers_of(conn: &Connection) -> Result<Vec<serde_json::Value>, String> {
     // Secrets stay server-side: this listing returns `has_password` instead
     // of the plaintext column, so the password never crosses the IPC bridge
     // unless someone explicitly invokes `reveal_server_password`. The edit
@@ -5761,7 +5931,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
     // ORDER BY (position, id): `position` is the manual drag-to-reorder rank
     // (default 0 for never-reordered rows), and id breaks ties so the order is
     // stable and, before any reorder, identical to the old rowid order.
-    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout FROM servers ORDER BY position, id")
+    let mut stmt = conn.prepare("SELECT id, name, host, port, username, password, credential_id, folder_id, proxy_type, proxy_host, proxy_port, tunnels, auth_type, key_id, autostart, mirrors, color, notes, run_on_connect, jump_host_id, position, pinned_at, legacy_algorithms, terminal_only, connection_type, serial_port, serial_baud, serial_data_bits, serial_parity, serial_stop_bits, serial_flow, rdp_width, rdp_height, rdp_nla, rdp_clipboard, rdp_performance, rdp_hidpi, rdp_files, rdp_sound, rdp_drive, rdp_drive_writable, rdp_monitors, rdp_keyboard_layout, compression FROM servers ORDER BY position, id")
         .map_err(|e| format!("[DATABASE] PREPARE_FAILED: {}", e))?;
 
     let rows = stmt.query_map([], |row| {
@@ -5828,6 +5998,7 @@ async fn get_servers(state: tauri::State<'_, DbState>) -> Result<Vec<serde_json:
             "pinned_at": row.get::<_, Option<i64>>(21)?,
             "legacy_algorithms": row.get::<_, i64>(22)? != 0,
             "terminal_only": row.get::<_, i64>(23)? != 0,
+            "compression": row.get::<_, bool>("compression")?,
             "connection_type": connection_type,
             "serial": serial,
             "rdp": rdp,
@@ -6619,6 +6790,16 @@ fn missing_identity_reason(
     }
 }
 
+/// What a server's connections may negotiate: its own two settings, and the
+/// host-key types already trusted for it. Read by name, in this one place:
+/// one setting taken for the other would allow SHA-1 without a word.
+fn server_policy(conn: &rusqlite::Connection, server_id: i32, known_key_types: Vec<String>) -> Result<ssh_connect::AlgorithmPolicy, String> {
+    conn.query_row("SELECT legacy_algorithms, compression FROM servers WHERE id = ?1", [server_id], |row| {
+        Ok(ssh_connect::AlgorithmPolicy { legacy: row.get("legacy_algorithms")?, compress: row.get("compression")?, known_key_types })
+    })
+    .map_err(|e| format!("[DB] server settings: {e}"))
+}
+
 /// Minimal auth/identity resolver for a ProxyJump bastion. Mirrors the
 /// vault-vs-custom / credential-join / key-loading rules of the main connect
 /// path but returns only what a jump hop needs (host, port, user, password,
@@ -6773,7 +6954,7 @@ async fn connect_jump_host(
         (jump, known)
     };
     let JumpIdentity { host, port, user, password, key: key_data, legacy_algorithms } = jump;
-    let policy = ssh_connect::AlgorithmPolicy { legacy: legacy_algorithms, known_key_types };
+    let policy = ssh_connect::AlgorithmPolicy::of_hop(legacy_algorithms, known_key_types);
     let effective_user = if user.trim().is_empty() {
         "root".to_string()
     } else {
@@ -6860,6 +7041,10 @@ async fn connect_jump_host(
                         "jump host {}:{} offers only legacy algorithms ({}). If you trust it, turn on \u{201c}Allow legacy algorithms\u{201d} in the jump host's settings.",
                         host, port, names.join(", ")
                     ),
+                    kind: ConnectErrorKind::Algorithm,
+                },
+                (None, None) if ssh_connect::takes_only_compressed(&e) => ConnectFailure {
+                    reason: format!("jump host {}:{} takes only compressed connections, and Solanum makes none to a jump host.", host, port),
                     kind: ConnectErrorKind::Algorithm,
                 },
                 (None, None) => {
@@ -7243,7 +7428,6 @@ async fn initiate_connection(
             None,                       // effective_key_id (auth code branches on key_data, not this)
             "[]".to_string(),           // tunnels_json — no auto-start tunnels
             None,                       // jump_host_id — quick connect never bounces through a bastion
-            false,                      // legacy_algorithms — never for a one-off target
             false,                      // terminal_only — no saved setting; detection still applies
         ))
     } else {
@@ -7272,7 +7456,7 @@ async fn initiate_connection(
                    s.key_id   as s_key,  c.key_id   as c_key,
                    s.proxy_type, s.proxy_host, s.proxy_port,
                    s.auth_type, c.auth_type as cred_auth_type, s.tunnels,
-                   s.jump_host_id, c.id, s.legacy_algorithms, s.terminal_only
+                   s.jump_host_id, c.id, s.terminal_only
             FROM servers s
             LEFT JOIN credentials c ON s.credential_id = c.id
             WHERE s.id=?1
@@ -7300,8 +7484,7 @@ async fn initiate_connection(
             let tunnels_json: String = row.get::<_, Option<String>>(13).unwrap_or_default().unwrap_or_else(|| "[]".to_string());
             let jump_host_id: Option<i32> = row.get::<_, Option<i32>>(14).unwrap_or_default();
             let credential_found = row.get::<_, Option<i32>>(15).unwrap_or_default().is_some();
-            let legacy_algorithms = row.get::<_, i64>(16).map_err(|e| format!("[DB] legacy_algorithms: {}", e))? != 0;
-            let terminal_only = row.get::<_, i64>(17).map_err(|e| format!("[DB] terminal_only: {}", e))? != 0;
+            let terminal_only = row.get::<_, i64>(16).map_err(|e| format!("[DB] terminal_only: {}", e))? != 0;
 
             // Single source of truth per auth_type — no field mixing.
             // - vault: identity comes ENTIRELY from the credential row. Any
@@ -7342,14 +7525,14 @@ async fn initiate_connection(
             };
             identity_gap = missing_identity_reason(&server_auth_type, credential_found, cred_auth_type.as_deref(), key_data.is_some());
 
-            Some((host, port, username, password, key_data, proxy_type, proxy_host, proxy_port, server_auth_type, cred_auth_type, key_id, effective_key_id, tunnels_json, jump_host_id, legacy_algorithms, terminal_only))
+            Some((host, port, username, password, key_data, proxy_type, proxy_host, proxy_port, server_auth_type, cred_auth_type, key_id, effective_key_id, tunnels_json, jump_host_id, terminal_only))
         } else {
             None
         }
     }
     };
 
-    let (host, port, user, password, key_data, proxy_type, proxy_host, proxy_port, server_auth_type, cred_auth_type, db_key_id, effective_key_id, tunnels_json, jump_host_id, legacy_algorithms, terminal_only) = match db_res {
+    let (host, port, user, password, key_data, proxy_type, proxy_host, proxy_port, server_auth_type, cred_auth_type, db_key_id, effective_key_id, tunnels_json, jump_host_id, terminal_only) = match db_res {
         Some(val) => val,
         None => {
             return Err("Server not found".into());
@@ -7392,19 +7575,20 @@ async fn initiate_connection(
         }
     };
 
-    // What this connection may negotiate: the server's legacy setting, and the
+    // What this connection may negotiate: the server's settings, and the
     // host-key types already trusted for it first (F-076, F-029). A store that
     // cannot be read here cannot be read by the host-key check either, which
     // then refuses the connection; the order alone is not worth failing on.
+    // A one-off target has no settings: nothing old, nothing compressed.
     let policy = {
-        let known_key_types = match db_state.conn.lock() {
-            Ok(guard) => guard
-                .as_ref()
-                .and_then(|conn| ssh_manager::known_key_types(conn, &host, port_u16).ok())
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        ssh_connect::AlgorithmPolicy { legacy: legacy_algorithms, known_key_types }
+        let conn_guard = db_state.conn.lock().map_err(|_| "[STATE] LOCK_FAILED")?;
+        let conn = conn_guard.as_ref().ok_or("[STATE] DATABASE_NOT_INITIALIZED")?;
+        let known_key_types = ssh_manager::known_key_types(conn, &host, port_u16).unwrap_or_default();
+        if quick_connect {
+            ssh_connect::AlgorithmPolicy { known_key_types, ..Default::default() }
+        } else {
+            server_policy(conn, server_id, known_key_types)?
+        }
     };
 
     // DB resolution succeeded — now register the fingerprint sender. From here
@@ -8323,6 +8507,15 @@ async fn initiate_connection(
                         ),
                         ConnectErrorKind::Algorithm,
                     ),
+                    (None, None) if ssh_connect::takes_only_compressed(&e) => (
+                        format!(
+                            "{}:{} takes only compressed connections. Turn on \u{201c}Compress\u{201d} in its settings{}.",
+                            host,
+                            port,
+                            if quick_connect { " (save it as a server first)" } else { "" }
+                        ),
+                        ConnectErrorKind::Algorithm,
+                    ),
                     (None, None) => {
                         let kind = classify_russh_error(&e);
                         let target = format!("{}:{}", host, port);
@@ -8814,14 +9007,47 @@ async fn mirror_dry_run(
     session_id: String,
     spec: mirror::MirrorSpec,
 ) -> Result<mirror::DryRunReport, String> {
+    let (epoch, before, handle) = mirror_connection(&ssh, &session_id).await?;
+    let (report, preview) = mirror::dry_run(handle, spec).await?;
+    keep_mirror_preview(&ssh, &epoch, &session_id, before, &report.preview_id, preview).await?;
+    Ok(report)
+}
+
+/// What a preview or a start works on, and what tells later that it is out of
+/// date: the profile's epoch and the session's generation, read before its
+/// connection.
+async fn mirror_connection(
+    ssh: &SshState,
+    session_id: &str,
+) -> Result<(ssh_manager::ProfileEpoch, u64, Arc<ssh_connect::Conn<ssh_manager::ClientHandler>>), String> {
     mirror_available()?;
-    refuse_if_terminal_only(&ssh, &session_id)?;
-    let handle = {
-        let conns = ssh.connections.lock().await;
-        conns.get(&session_id).cloned()
-            .ok_or_else(|| "Session not connected".to_string())?
-    };
-    mirror::dry_run(handle, spec).await
+    refuse_if_terminal_only(ssh, session_id)?;
+    // A lock that runs while a mirror starts sweeps the mirrors before it is
+    // registered; while one runs, nothing new starts (N-020).
+    let epoch = ssh.epoch();
+    if epoch.closing() {
+        return Err(ssh_manager::PROFILE_CLOSING_MSG.into());
+    }
+    let generation = ssh.session_generation.lock().await.get(session_id).copied().unwrap_or(0);
+    let handle = ssh.connections.lock().await.get(session_id).cloned().ok_or("Session not connected")?;
+    Ok((epoch, generation, handle))
+}
+
+/// Keep a preview for its start, unless the session or the profile it was made
+/// in is gone by now: session ids start again in every profile.
+async fn keep_mirror_preview(
+    ssh: &SshState,
+    epoch: &ssh_manager::ProfileEpoch,
+    session_id: &str,
+    before: u64,
+    id: &str,
+    preview: mirror::Preview,
+) -> Result<(), String> {
+    let now = ssh.session_generation.lock().await.get(session_id).copied().unwrap_or(0);
+    if now != before || !ssh.mirror_previews.keep(epoch, session_id, before, id, preview) {
+        return Err("The session was disconnected or the profile locked while the folders were compared.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -8830,23 +9056,13 @@ async fn start_mirror(
     ssh: tauri::State<'_, SshState>,
     mirrors: tauri::State<'_, MirrorMap>,
     session_id: String,
-    spec: mirror::MirrorSpec,
+    // The report's: a mirror starts only as its preview showed it.
+    preview_id: String,
 ) -> Result<String, String> {
-    mirror_available()?;
-    refuse_if_terminal_only(&ssh, &session_id)?;
-    // A lock that runs while this mirror starts sweeps the mirrors before it
-    // is registered; while one runs, nothing new starts (N-020).
-    let epoch = ssh.epoch();
-    if epoch.closing() {
-        return Err(ssh_manager::PROFILE_CLOSING_MSG.into());
-    }
-    let before = ssh.session_generation.lock().await.get(&session_id).copied().unwrap_or(0);
-    let handle = {
-        let conns = ssh.connections.lock().await;
-        conns.get(&session_id).cloned()
-            .ok_or_else(|| "Session not connected".to_string())?
-    };
-    let id = mirror::start(mirror_events(&app), session_id.clone(), handle, Arc::clone(&mirrors), spec).await?;
+    let (epoch, before, handle) = mirror_connection(&ssh, &session_id).await?;
+    // Last: a start refused above leaves the preview for another try.
+    let mirror::Preview { spec, seen } = ssh.mirror_previews.take(&session_id, before, &preview_id)?;
+    let id = mirror::start(mirror_events(&app), session_id.clone(), handle, Arc::clone(&mirrors), spec, Some(seen)).await?;
     if stop_mirror_started_too_late(&ssh.session_generation, &mirrors, &session_id, before, &epoch, &id).await {
         return Err("The session was disconnected or the profile locked while the mirror started, so it was stopped again.".into());
     }
@@ -9220,14 +9436,19 @@ async fn ack_terminal_output(state: tauri::State<'_, SshState>, terminal_id: Str
 /// while the user copies a password in another app.
 #[tauri::command]
 async fn read_clipboard_text(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<String, String> {
-    use tauri_plugin_clipboard_manager::ClipboardExt;
-    #[cfg(not(target_os = "android"))]
-    if !clipboard_read_allowed(window.is_focused()) {
+    if !window_in_use(&window) {
         return Err("[CLIPBOARD] NOT_FOCUSED: click into the Solanum window, then paste again".into());
     }
     #[cfg(target_os = "android")]
-    let _ = &window;
-    match app.clipboard().read_text() {
+    {
+        // The plugin refuses text copied with formatting (a web page's).
+        android::clipboard_text(&app)
+            .await
+            .map_err(|e| format!("[CLIPBOARD] {e}"))?
+            .ok_or_else(|| "[CLIPBOARD] NOT_READ: Android did not let Solanum read the clipboard. Tap Solanum, then paste again.".into())
+    }
+    #[cfg(not(target_os = "android"))]
+    match tauri_plugin_clipboard_manager::ClipboardExt::clipboard(&app).read_text() {
         Ok(text) => Ok(text),
         // An empty clipboard (or one holding something that isn't text, e.g.
         // a copied image) surfaces as this specific, stable arboard error
@@ -9242,9 +9463,27 @@ async fn read_clipboard_text(app: tauri::AppHandle, window: tauri::WebviewWindow
 
 /// Whether the window's focus state allows a clipboard read: only a definite
 /// "not focused" refuses. If the platform cannot tell, paste keeps working.
-#[cfg_attr(target_os = "android", allow(dead_code))]
 fn clipboard_read_allowed<E>(focused: Result<bool, E>) -> bool {
     !matches!(focused, Ok(false))
+}
+
+/// Android's window focus, from its events: tao's `is_focused` always says no
+/// there.
+#[cfg(target_os = "android")]
+static ANDROID_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether Solanum's window is the one in use: the clipboard is read and
+/// written only then.
+fn window_in_use(window: &tauri::WebviewWindow) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let _ = window;
+        clipboard_read_allowed::<()>(Ok(ANDROID_FOCUSED.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        clipboard_read_allowed(window.is_focused())
+    }
 }
 
 #[tauri::command]
@@ -10614,6 +10853,62 @@ async fn sftp_set_owner(
     Ok(())
 }
 
+/// A transfer's card in the window, and its place among those the user's Cancel
+/// reaches (`sftp_cancel_transfer`), which it leaves with the guard.
+async fn transfer_card(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, SshState>,
+    session_id: &str,
+    kind: &'static str,
+    name: String,
+) -> (transfers::Card, impl Drop) {
+    use tauri::Emitter;
+    struct Registered {
+        cancels: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+        id: String,
+    }
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            // If somebody holds the lock, one flag more is no harm; waiting here would be.
+            if let Ok(mut cancels) = self.cancels.try_lock() {
+                cancels.remove(&self.id);
+            }
+        }
+    }
+    let id = transfer_id();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancels = Arc::clone(&state.transfer_cancels);
+    cancels.lock().await.insert(id.clone(), Arc::clone(&cancel));
+    let registered = Registered { cancels, id: id.clone() };
+    let (app, event) = (app.clone(), format!("sftp-transfer-{}", session_id));
+    let card = transfers::Card::new(cancel, move |now| {
+        let _ = app.emit(&event, serde_json::json!({
+            "id": id, "name": name, "kind": kind,
+            "bytes": now.bytes, "total": now.total,
+            "status": now.status, "error": now.error, "skipped": now.skipped,
+        }));
+    });
+    (card, registered)
+}
+
+/// Where a download goes and what it is called, looked at BEFORE the network is
+/// touched. Without `overwrite` (the user agreed) nothing that is there is replaced,
+/// a broken link included: the error `EXISTS:<path>` has the window ask.
+async fn download_place(remote_path: &str, local_dir: String, folder: bool, overwrite: bool) -> Result<(local_path::Place, String), String> {
+    let name = local_path::remote_leaf(remote_path)?.to_string();
+    on_disk(move || {
+        let target = local_path::download_target(&local_dir, &name)?;
+        if folder {
+            target.check_spelling()?;
+        }
+        if !overwrite && target.is_taken() {
+            return Err(format!("EXISTS:{}", target.path().display()));
+        }
+        Ok((target, name))
+    })
+    .await
+}
+
 /// Download one remote file into the folder `local_dir`. The webview picks only
 /// the folder: the file is named here, after the remote file, because the server
 /// chooses that name (see `local_path::download_target`).
@@ -10626,136 +10921,15 @@ async fn sftp_download_file(
     local_dir: String,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
-    use tauri::Emitter;
-    use tokio::io::AsyncReadExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // Validate the destination BEFORE touching the network: the name must be a
-    // plain file name on this OS, land directly in the chosen folder, and pass
-    // the write policy (no system folders, start-up files, ~/.ssh, ...).
-    let name = local_path::remote_leaf(&remote_path)?.to_string();
-    let local_path = local_path::download_target(&local_dir, &name)?;
-
-    // Overwrite protection: when the caller has NOT explicitly opted in
-    // (overwrite==Some(true)), refuse to clobber an existing local file.
-    // The sentinel error string `EXISTS:<path>` lets the frontend tell
-    // the difference between "real failure" and "you would have replaced
-    // something" and surface the apply-to-all confirmation modal. A broken
-    // symlink counts as existing.
-    let exists = std::fs::symlink_metadata(&local_path).is_ok();
-    if overwrite != Some(true) && exists {
-        return Err(format!("EXISTS:{}", local_path.display()));
-    }
-
+    let overwrite = overwrite == Some(true);
+    let (target, name) = download_place(&remote_path, local_dir, false, overwrite).await?;
     let sftp = get_sftp_session(&state, &session_id).await?;
-
-    // Stat first so we can report a progress percentage. If the server doesn't
-    // know the size (some edge SFTP servers omit it), we still report bytes
-    // transferred so the UI can show throughput at least.
-    let total = match sftp.metadata(&remote_path).await {
-        Ok(m) => m.size.unwrap_or(0),
-        Err(_) => 0,
-    };
-    let id = transfer_id();
-    let event_name = format!("sftp-transfer-{}", session_id);
-    let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
-        let _ = app.emit(
-            &event_name,
-            serde_json::json!({
-                "id": id, "name": name, "kind": "download",
-                "bytes": bytes, "total": total,
-                "status": status, "error": error,
-            }),
-        );
-    };
-
-    // Register a cancel flag the user can flip via `sftp_cancel_transfer`.
-    // RAII-removed at the end so the map doesn't pile up across many
-    // sequential transfers.
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancels_map = Arc::clone(&state.transfer_cancels);
-    cancels_map.lock().await.insert(id.clone(), Arc::clone(&cancel));
-    struct CancelGuard {
-        map: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
-        id: String,
-    }
-    impl Drop for CancelGuard {
-        fn drop(&mut self) {
-            // Best-effort cleanup; if the lock is contended we'd rather leak
-            // a slot than block the drop, but in practice this never blocks.
-            if let Ok(mut g) = self.map.try_lock() {
-                g.remove(&self.id);
-            }
-        }
-    }
-    let _guard = CancelGuard { map: Arc::clone(&cancels_map), id: id.clone() };
-
-    emit_progress(0, "progress", None);
-
-    let mut remote_file = sftp
-        .open(&remote_path)
-        .await
-        .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to open remote file: {}", e) })?;
-    // The download goes to `<name>.<hex>.part` beside the target and replaces
-    // it only once complete (F-025): an error or a cancel removes the part and
-    // never touches an existing file. Where a symlink at the target points was
-    // checked by `download_target`; replacing replaces the link itself.
-    let mut part = atomic_transfer::LocalPart::create(&local_path)
-        .await
-        .map_err(|e| { emit_progress(0, "error", Some(e.to_string())); format!("Failed to create local file: {}", e) })?;
-
-    // 256 KiB chunks: large enough to keep the SSH window pipelined on
-    // high-latency links (with window_size=8 MiB we want ~16+ chunks in
-    // flight), small enough to keep per-iteration latency low for the
-    // progress meter (and the cancel poll).
-    let mut buf = vec![0u8; atomic_transfer::CHUNK];
-    let mut transferred: u64 = 0;
-    let mut last_report = std::time::Instant::now();
-    use tokio::io::AsyncWriteExt;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(part);
-            emit_progress(transferred, "cancelled", None);
-            return Err("cancelled".into());
-        }
-        let n = remote_file
-            .read(&mut buf)
-            .await
-            .map_err(|e| { emit_progress(transferred, "error", Some(e.to_string())); format!("read: {}", e) })?;
-        if n == 0 { break; }
-        part.file()
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| { emit_progress(transferred, "error", Some(e.to_string())); format!("write: {}", e) })?;
-        transferred += n as u64;
-        // Throttle progress events: each one crosses the IPC boundary, and
-        // 10 Hz is more than enough for a smooth progress bar.
-        if last_report.elapsed() >= std::time::Duration::from_millis(100) {
-            emit_progress(transferred, "progress", None);
-            last_report = std::time::Instant::now();
-        }
-    }
-    match part.commit(overwrite == Some(true)).await {
-        Ok(()) => {}
-        Err(atomic_transfer::CommitError::Exists) => {
-            emit_progress(transferred, "error", Some("a file with this name appeared meanwhile".into()));
-            return Err(format!("EXISTS:{}", local_path.display()));
-        }
-        Err(atomic_transfer::CommitError::Io(e)) => {
-            emit_progress(transferred, "error", Some(e.clone()));
-            return Err(format!("save {}: {}", local_path.display(), e));
-        }
-    }
-    emit_progress(transferred, "done", None);
-    Ok(())
+    let (mut card, _registered) = transfer_card(&app, &state, &session_id, "download", name).await;
+    transfers::download_file(&sftp, &remote_path, target, overwrite, &mut card).await
 }
 
-/// Recursive remote directory download. Walks the remote tree under
-/// `remote_path`, mirrors its structure into `local_dir/{basename}`, and
-/// streams every file across with progress events aggregated under a SINGLE
-/// transfer id — so the UI shows one "folder of N files" card instead of one
-/// card per file. Cancellation uses the same `transfer_cancels` map as
-/// single-file downloads, so the user's Cancel button works identically.
+/// Download a remote folder with everything in it into the folder `local_dir`,
+/// under its own name (as `scp -r` does), on one card.
 #[tauri::command]
 async fn sftp_download_dir(
     app: tauri::AppHandle,
@@ -10765,263 +10939,19 @@ async fn sftp_download_dir(
     local_dir: String,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
-    use tauri::Emitter;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    // Destination is the PARENT directory. We'll create remote_path's
-    // basename underneath it so the user gets `local/{folder}/...`,
-    // matching scp -r and rsync semantics. The folder name comes from the
-    // server, so it gets the same checks as a downloaded file's name (a
-    // listed name `x/..` would otherwise make it `..`), and the folder must
-    // pass the write policy (`~/.config/autostart` is a folder too).
-    let folder_name = local_path::remote_leaf(&remote_path)?.to_string();
-    let local_root = local_path::download_target(&local_dir, &folder_name)?;
-
-    // Overwrite protection for the destination folder: if the target
-    // `local_dir/{folder}` already exists, refuse unless explicitly
-    // allowed. Per-file confirmation inside the tree would be unworkable
-    // for the bulk path — the user picks once at the directory level.
-    if overwrite != Some(true) && std::fs::symlink_metadata(&local_root).is_ok() {
-        return Err(format!("EXISTS:{}", local_root.display()));
-    }
-
+    // The user is asked once, for the folder: a question for each file in it
+    // would be unworkable.
+    let overwrite = overwrite == Some(true);
+    let (target, name) = download_place(&remote_path, local_dir, true, overwrite).await?;
     let sftp = get_sftp_session(&state, &session_id).await?;
+    let (mut card, _registered) = transfer_card(&app, &state, &session_id, "download", name).await;
+    transfers::download_dir(&sftp, &remote_path, target, overwrite, &mut card).await
+}
 
-    let id = transfer_id();
-    let event_name = format!("sftp-transfer-{}", session_id);
-
-    // Register cancel flag early so the user can abort even during the
-    // enumeration phase (which can be slow on a deep tree with many dirs).
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancels_map = Arc::clone(&state.transfer_cancels);
-    cancels_map.lock().await.insert(id.clone(), Arc::clone(&cancel));
-    struct CancelGuard {
-        map: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
-        id: String,
-    }
-    impl Drop for CancelGuard {
-        fn drop(&mut self) {
-            if let Ok(mut g) = self.map.try_lock() {
-                g.remove(&self.id);
-            }
-        }
-    }
-    let _guard = CancelGuard { map: Arc::clone(&cancels_map), id: id.clone() };
-
-    // Entries left out because their names can't be local file names here;
-    // reported with every event so the card can say so when it finishes.
-    let skipped = AtomicU64::new(0);
-    let skipped_ref = &skipped;
-    let id_for_emit = id.clone();
-    let name_for_emit = folder_name.clone();
-    let app_for_emit = app.clone();
-    let event_for_emit = event_name.clone();
-    let emit_progress = move |bytes: u64, total: u64, status: &str, error: Option<String>| {
-        let _ = app_for_emit.emit(
-            &event_for_emit,
-            serde_json::json!({
-                "id": id_for_emit, "name": name_for_emit, "kind": "download",
-                "bytes": bytes, "total": total,
-                "status": status, "error": error,
-                "skipped": skipped_ref.load(Ordering::Relaxed),
-            }),
-        );
-    };
-
-    emit_progress(0, 0, "progress", None);
-
-    // Phase 1: enumerate. Collect every file under remote_path along with
-    // its relative path (so we can preserve the tree on the local side) and
-    // its size (so the progress bar has a meaningful total). Tracked
-    // iteratively with an explicit stack so we don't blow the async-recursion
-    // budget on pathological trees.
-    let remote_root = remote_path.trim_end_matches('/').to_string();
-    // (rel, size): the server path is the root and `rel`, rebuilt when it is
-    // downloaded, so a long folder path is not kept twice (A-002).
-    let mut files: Vec<(String, u64)> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    // Every listing of the walk shares one budget, and it goes no deeper than
-    // MAX_WALK_DEPTH (A-002); a cut listing stops it before any download.
-    let mut budget = sftp_list::WalkBudget::new();
-    let mut stack: Vec<(String, usize)> = vec![(remote_root.clone(), 0)];
-
-    while let Some((dir, depth)) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            emit_progress(0, total_bytes, "cancelled", None);
-            return Err("cancelled".into());
-        }
-        let listing = if depth > sftp_list::MAX_WALK_DEPTH {
-            Err(sftp_list::walk_too_large(&remote_root))
-        } else {
-            match sftp_list::list_dir_unless(&sftp, &dir, Some(&mut budget), &|| cancel.load(Ordering::Relaxed)).await {
-                Err(sftp_list::ListError::Stopped) => {
-                    emit_progress(0, total_bytes, "cancelled", None);
-                    return Err("cancelled".into());
-                }
-                Ok(listing) => match listing.cut {
-                    Some(cut) => Err(format!("{}: the folder is too large to download from here: {}", dir, cut.describe())),
-                    None => Ok(listing),
-                },
-                Err(e) => Err(format!("read_dir {}: {}", dir, e.describe(&remote_root))),
-            }
-        };
-        let listing = match listing {
-            Ok(listing) => listing,
-            Err(e) => {
-                emit_progress(0, total_bytes, "error", Some(e.clone()));
-                return Err(e);
-            }
-        };
-        for entry in listing.entries {
-            let name = entry.file_name();
-            if name == "." || name == ".." { continue; }
-            // Skip (and count) any entry whose name isn't a plain file name on
-            // this OS. A hostile SFTP server can return `../../x`, `..\x`,
-            // `C:x` or `CON` here; joining that onto local_root below would
-            // escape the chosen folder (zip-slip → arbitrary local write) or
-            // create something Windows treats specially. See local_path.
-            if !is_safe_dir_entry_name(&name) {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let full = format!("{}/{}", dir.trim_end_matches('/'), name);
-            if entry.file_type().is_dir() {
-                stack.push((full, depth + 1));
-            } else if entry.file_type().is_file() {
-                let size = entry.metadata().size.unwrap_or(0);
-                let rel = full.strip_prefix(&remote_root)
-                    .map(|s| s.trim_start_matches('/').to_string())
-                    .unwrap_or_else(|| name.clone());
-                total_bytes = total_bytes.saturating_add(size);
-                files.push((rel, size));
-            }
-            // Symlinks and other types skipped — same conservative policy
-            // as the mirror module.
-        }
-    }
-
-    if files.is_empty() {
-        // Still create the (empty) destination folder so the UI sees the
-        // shape — otherwise the user sees "done" with nothing to show for it.
-        let _ = tokio::fs::create_dir_all(&local_root).await;
-        emit_progress(0, 0, "done", None);
-        return Ok(());
-    }
-
-    // Phase 2: download. The local destination tree is rooted at
-    // {local_dir}/{folder_name}/... so multi-level files preserve their
-    // structure. Create each parent directory lazily right before we open
-    // the file.
-    if let Err(e) = tokio::fs::create_dir_all(&local_root).await {
-        emit_progress(0, total_bytes, "error", Some(format!("create {}: {}", local_root.display(), e)));
-        return Err(format!("create root: {}", e));
-    }
-    // Where the root really is (in a merge it may be a symlink the user made,
-    // already checked by download_target): every file must land under it.
-    let root_real = match local_root.canonicalize() {
-        Ok(p) => p,
-        Err(e) => {
-            emit_progress(0, total_bytes, "error", Some(format!("{}: {}", local_root.display(), e)));
-            return Err(format!("create root: {}", e));
-        }
-    };
-
-    let mut transferred: u64 = 0;
-    let mut last_report = std::time::Instant::now();
-    let mut buf = vec![0u8; 256 * 1024];
-
-    for (rel, size) in &files {
-        let remote_file_path = &format!("{}/{}", remote_root, rel);
-        if cancel.load(Ordering::Relaxed) {
-            emit_progress(transferred, total_bytes, "cancelled", None);
-            return Err("cancelled".into());
-        }
-
-        // Every component of `rel` passed is_safe_dir_entry_name, so joining
-        // them one by one builds real nested folders on every OS. Each file is
-        // checked where it really lands before any folder is created: it must
-        // pass the write policy and stay under the real root (in a merge, a
-        // folder that already exists inside may be a symlink to elsewhere).
-        // A file that fails is skipped and counted, like an unsafe name.
-        let dest = rel.split('/').fold(local_root.clone(), |p, c| p.join(c));
-        let dest = match guard_local_path(&dest, LocalAccess::Write) {
-            Ok(d) if d.starts_with(&root_real) => d,
-            _ => {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                total_bytes = total_bytes.saturating_sub(*size);
-                continue;
-            }
-        };
-        if let Some(parent) = dest.parent() {
-            if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("mkdir {}: {}", parent.display(), e)));
-                return Err(format!("mkdir {}: {}", parent.display(), e));
-            }
-        }
-
-        let mut remote_file = match sftp.open(remote_file_path).await {
-            Ok(f) => f,
-            Err(e) => {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("open {}: {}", remote_file_path, e)));
-                return Err(format!("open {}: {}", remote_file_path, e));
-            }
-        };
-        // Each file goes through a part file beside it (F-025): an error or a
-        // cancel leaves any file already there as it was.
-        let mut part = match atomic_transfer::LocalPart::create(&dest).await {
-            Ok(p) => p,
-            Err(e) => {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("create {}: {}", dest.display(), e)));
-                return Err(format!("create {}: {}", dest.display(), e));
-            }
-        };
-
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                drop(part);
-                emit_progress(transferred, total_bytes, "cancelled", None);
-                return Err("cancelled".into());
-            }
-            let n = remote_file.read(&mut buf).await
-                .map_err(|e| {
-                    emit_progress(transferred, total_bytes, "error",
-                        Some(format!("read {}: {}", remote_file_path, e)));
-                    format!("read {}: {}", remote_file_path, e)
-                })?;
-            if n == 0 { break; }
-            part.file().write_all(&buf[..n]).await
-                .map_err(|e| {
-                    emit_progress(transferred, total_bytes, "error",
-                        Some(format!("write {}: {}", dest.display(), e)));
-                    format!("write {}: {}", dest.display(), e)
-                })?;
-            transferred = transferred.saturating_add(n as u64);
-            if last_report.elapsed() >= std::time::Duration::from_millis(100) {
-                emit_progress(transferred, total_bytes, "progress", None);
-                last_report = std::time::Instant::now();
-            }
-        }
-        // A merge (the user agreed to overwrite) replaces files already there;
-        // otherwise a file that appeared meanwhile is left alone and counted.
-        match part.commit(overwrite == Some(true)).await {
-            Ok(()) => {}
-            Err(atomic_transfer::CommitError::Exists) => {
-                skipped.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(atomic_transfer::CommitError::Io(e)) => {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("save {}: {}", dest.display(), e)));
-                return Err(format!("save {}: {}", dest.display(), e));
-            }
-        }
-    }
-
-    emit_progress(transferred, total_bytes, "done", None);
-    Ok(())
+/// What an upload's card calls it: the name it gets, which a dropped link's target
+/// need not have.
+fn last_name(remote_path: &str) -> String {
+    remote_path.rsplit('/').find(|name| !name.is_empty()).unwrap_or(remote_path).to_string()
 }
 
 #[tauri::command]
@@ -11033,110 +10963,26 @@ async fn sftp_upload_file(
     remote_path: String,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
-    use tauri::Emitter;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    // It must be a regular file, not a device or kernel file (reading /dev/zero
+    // never ends). Reading system files to upload them is allowed.
+    let file = on_disk(move || local_path::file_to_send(&local_path)).await?;
 
     // Overwrite protection: stat the remote target first; refuse if it
     // exists and the caller hasn't explicitly opted in. Same `EXISTS:<path>`
     // sentinel as the download path.
     let sftp = get_sftp_session(&state, &session_id).await?;
-    if overwrite != Some(true) {
-        // lstat: a link at the name counts as existing, even a broken one.
-        if sftp.symlink_metadata(&remote_path).await.is_ok() {
-            return Err(format!("EXISTS:{}", remote_path));
-        }
+    let overwrite = overwrite == Some(true);
+    // lstat: a link at the name counts as existing, even a broken one.
+    if !overwrite && sftp.symlink_metadata(&remote_path).await.is_ok() {
+        return Err(format!("EXISTS:{}", remote_path));
     }
 
-    // Source must exist and must not be a device or kernel file (reading
-    // /dev/zero never ends). Reading system files to upload them is allowed.
-    let _guarded_local = guard_local_path(&local_path, LocalAccess::Read)?;
-
-    let total = std::fs::metadata(&local_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let name = std::path::Path::new(&local_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file")
-        .to_string();
-    let id = transfer_id();
-    let event_name = format!("sftp-transfer-{}", session_id);
-    let emit_progress = |bytes: u64, status: &str, error: Option<String>| {
-        let _ = app.emit(
-            &event_name,
-            serde_json::json!({
-                "id": id, "name": name, "kind": "upload",
-                "bytes": bytes, "total": total,
-                "status": status, "error": error,
-            }),
-        );
-    };
-
-    // Symmetric to sftp_download_file: register a cancel flag and clean it
-    // up via RAII so a long-running upload can be stopped from the UI.
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancels_map = Arc::clone(&state.transfer_cancels);
-    cancels_map.lock().await.insert(id.clone(), Arc::clone(&cancel));
-    struct CancelGuard {
-        map: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
-        id: String,
-    }
-    impl Drop for CancelGuard {
-        fn drop(&mut self) {
-            if let Ok(mut g) = self.map.try_lock() {
-                g.remove(&self.id);
-            }
-        }
-    }
-    let _guard = CancelGuard { map: Arc::clone(&cancels_map), id: id.clone() };
-
-    emit_progress(0, "progress", None);
-
-    // Stream the file from disk in chunks rather than slurping the whole thing
-    // into a Vec — keeps memory bounded for multi-GB transfers and lets us
-    // emit progress along the way. The upload goes into a hidden part file
-    // that replaces the target only once complete (F-025, atomic_transfer).
-    let mut transferred: u64 = 0;
-    let mut last_report = std::time::Instant::now();
-    let result = {
-        let mut on_chunk = |offset: u64, chunk: &[u8]| {
-            transferred = offset + chunk.len() as u64;
-            if last_report.elapsed() >= std::time::Duration::from_millis(100) {
-                emit_progress(transferred, "progress", None);
-                last_report = std::time::Instant::now();
-            }
-            !cancel.load(Ordering::Relaxed)
-        };
-        atomic_transfer::replace_remote_file(
-            &sftp, &remote_path, std::path::Path::new(&local_path), overwrite == Some(true), &mut on_chunk,
-        ).await
-    };
-    match result {
-        Ok(replaced) => {
-            // A note on a finished card: a hidden copy of the old version stayed.
-            emit_progress(transferred, "done", replaced.note());
-            Ok(())
-        }
-        Err(atomic_transfer::ReplaceError::Cancelled) => {
-            emit_progress(transferred, "cancelled", None);
-            Err("cancelled".into())
-        }
-        Err(atomic_transfer::ReplaceError::Exists) => {
-            emit_progress(transferred, "error", Some("a file with this name exists".into()));
-            Err(format!("EXISTS:{}", remote_path))
-        }
-        Err(atomic_transfer::ReplaceError::Failed(e)) => {
-            emit_progress(transferred, "error", Some(e.clone()));
-            Err(format!("Upload failed: {}", e))
-        }
-    }
+    let (mut card, _registered) = transfer_card(&app, &state, &session_id, "upload", last_name(&remote_path)).await;
+    transfers::upload_file(&sftp, &file, &remote_path, overwrite, &mut card).await
 }
 
-/// Recursive directory upload — mirror of sftp_download_dir. Walks the local
-/// tree, mkdirs each subdirectory on the remote, then streams every file
-/// through the same flags+chunk logic as sftp_upload_file. Cancel flag and
-/// EXISTS sentinel match the download path so the UI can reuse its prompt /
-/// progress / abort hooks unchanged.
+/// Upload a local folder with everything in it as the remote folder
+/// `remote_path`, on one card.
 #[tauri::command]
 async fn sftp_upload_dir(
     app: tauri::AppHandle,
@@ -11146,202 +10992,17 @@ async fn sftp_upload_dir(
     remote_path: String,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
-    use tauri::Emitter;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    // remote_path is the PARENT directory; we hang the basename of
-    // local_path underneath it. Matches scp -r / sftp_download_dir.
-    let _guarded_local = guard_local_path(&local_path, LocalAccess::Read)?;
-
-    let local_root = std::path::PathBuf::from(&local_path);
-    let folder_name = local_root
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("folder")
-        .to_string();
-    let folder_name = if folder_name.is_empty() { "folder".to_string() } else { folder_name };
+    let folder = on_disk(move || local_path::folder_to_send(&local_path)).await?;
+    let name = last_name(&remote_path);
 
     let sftp = get_sftp_session(&state, &session_id).await?;
-
-    // Overwrite gate on the destination folder. Refuse unless the caller
-    // explicitly opted in — symmetric with sftp_download_dir.
-    let remote_root = format!("{}/{}",
-        remote_path.trim_end_matches('/'),
-        folder_name);
-    if overwrite != Some(true) {
-        if sftp.metadata(&remote_root).await.is_ok() {
-            return Err(format!("EXISTS:{}", remote_root));
-        }
+    // Asked once, for the folder, as for a download.
+    let overwrite = overwrite == Some(true);
+    if !overwrite && sftp.metadata(&remote_path).await.is_ok() {
+        return Err(format!("EXISTS:{}", remote_path));
     }
-
-    let id = transfer_id();
-    let event_name = format!("sftp-transfer-{}", session_id);
-
-    // Cancel flag registered before the slow enumeration so the user can
-    // abort even while we're walking a deep tree.
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancels_map = Arc::clone(&state.transfer_cancels);
-    cancels_map.lock().await.insert(id.clone(), Arc::clone(&cancel));
-    struct CancelGuard {
-        map: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
-        id: String,
-    }
-    impl Drop for CancelGuard {
-        fn drop(&mut self) {
-            if let Ok(mut g) = self.map.try_lock() {
-                g.remove(&self.id);
-            }
-        }
-    }
-    let _guard = CancelGuard { map: Arc::clone(&cancels_map), id: id.clone() };
-
-    let id_for_emit = id.clone();
-    let name_for_emit = folder_name.clone();
-    let app_for_emit = app.clone();
-    let event_for_emit = event_name.clone();
-    let emit_progress = move |bytes: u64, total: u64, status: &str, error: Option<String>| {
-        let _ = app_for_emit.emit(
-            &event_for_emit,
-            serde_json::json!({
-                "id": id_for_emit, "name": name_for_emit, "kind": "upload",
-                "bytes": bytes, "total": total,
-                "status": status, "error": error,
-            }),
-        );
-    };
-
-    emit_progress(0, 0, "progress", None);
-
-    // Phase 1: enumerate. Collect every local file under local_root along
-    // with its relative path (POSIX-style for the remote side) and size.
-    // Iterative walk with an explicit stack so we never overflow async
-    // recursion on pathological trees.
-    let mut files: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
-    let mut dirs: Vec<String> = Vec::new(); // relative dir paths (POSIX) to mkdir on remote
-    let mut total_bytes: u64 = 0;
-    let mut stack: Vec<std::path::PathBuf> = vec![local_root.clone()];
-
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            emit_progress(0, total_bytes, "cancelled", None);
-            return Err("cancelled".into());
-        }
-        let read = match std::fs::read_dir(&dir) {
-            Ok(r) => r,
-            Err(e) => {
-                emit_progress(0, total_bytes, "error", Some(format!("read_dir {:?}: {}", dir, e)));
-                return Err(format!("read_dir {:?}: {}", dir, e));
-            }
-        };
-        for entry in read {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            let ft = match entry.file_type() {
-                Ok(ft) => ft,
-                Err(_) => continue,
-            };
-            let rel = path
-                .strip_prefix(&local_root)
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            if ft.is_dir() {
-                dirs.push(rel);
-                stack.push(path);
-            } else if ft.is_file() {
-                let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-                total_bytes = total_bytes.saturating_add(size);
-                files.push((path, rel, size));
-            }
-            // Symlinks and other types skipped — same as sftp_download_dir.
-        }
-    }
-
-    // Phase 2: mkdir the destination folder, then each enumerated subdir.
-    // SFTP's mkdir is per-level; we already collected them in pre-order from
-    // the stack walk but order isn't guaranteed shallow-first, so re-sort
-    // by path depth to make sure parents are created before children.
-    let _ = sftp.create_dir(&remote_root).await;
-    dirs.sort_by_key(|d| d.matches('/').count());
-    for rel in &dirs {
-        if cancel.load(Ordering::Relaxed) {
-            emit_progress(0, total_bytes, "cancelled", None);
-            return Err("cancelled".into());
-        }
-        let full = format!("{}/{}", remote_root.trim_end_matches('/'), rel);
-        // Tolerate already-exists — a parallel mkdir or an earlier partial
-        // run shouldn't abort the whole upload.
-        if sftp.metadata(&full).await.is_err() {
-            if let Err(e) = sftp.create_dir(&full).await {
-                emit_progress(0, total_bytes, "error", Some(format!("mkdir {}: {}", full, e)));
-                return Err(format!("mkdir {}: {}", full, e));
-            }
-        }
-    }
-
-    if files.is_empty() {
-        emit_progress(0, 0, "done", None);
-        return Ok(());
-    }
-
-    // Phase 3: stream each file up through a hidden part file that replaces
-    // the target only once complete (F-025, atomic_transfer), with a shared
-    // progress counter.
-    let mut transferred: u64 = 0;
-    let mut last_report = std::time::Instant::now();
-    // Replaced files whose previous version could not be deleted.
-    let mut leftovers: u64 = 0;
-
-    for (local_file_path, rel, _size) in &files {
-        if cancel.load(Ordering::Relaxed) {
-            emit_progress(transferred, total_bytes, "cancelled", None);
-            return Err("cancelled".into());
-        }
-        let remote_full = format!("{}/{}", remote_root.trim_end_matches('/'), rel);
-
-        let before_file = transferred;
-        let result = {
-            let mut on_chunk = |offset: u64, chunk: &[u8]| {
-                transferred = before_file.saturating_add(offset + chunk.len() as u64);
-                if last_report.elapsed() >= std::time::Duration::from_millis(100) {
-                    emit_progress(transferred, total_bytes, "progress", None);
-                    last_report = std::time::Instant::now();
-                }
-                !cancel.load(Ordering::Relaxed)
-            };
-            atomic_transfer::replace_remote_file(&sftp, &remote_full, local_file_path, overwrite == Some(true), &mut on_chunk).await
-        };
-        match result {
-            Ok(replaced) => {
-                if replaced.note().is_some() {
-                    leftovers += 1;
-                }
-            }
-            Err(atomic_transfer::ReplaceError::Cancelled) => {
-                emit_progress(transferred, total_bytes, "cancelled", None);
-                return Err("cancelled".into());
-            }
-            Err(atomic_transfer::ReplaceError::Exists) => {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("{} exists", remote_full)));
-                return Err(format!("EXISTS:{}", remote_full));
-            }
-            Err(atomic_transfer::ReplaceError::Failed(e)) => {
-                emit_progress(transferred, total_bytes, "error",
-                    Some(format!("upload {}: {}", remote_full, e)));
-                return Err(format!("upload {}: {}", remote_full, e));
-            }
-        }
-    }
-
-    let note = (leftovers > 0).then(|| format!(
-        "{} replaced file(s) left their previous version on the server as a hidden .solanum-old file",
-        leftovers
-    ));
-    emit_progress(transferred, total_bytes, "done", note);
-    Ok(())
+    let (mut card, _registered) = transfer_card(&app, &state, &session_id, "upload", name).await;
+    transfers::upload_dir(&sftp, folder, &remote_path, overwrite, &mut card).await
 }
 
 /// Flip the cancel flag for an in-flight SFTP transfer. The download / upload
@@ -11744,7 +11405,11 @@ async fn local_open_file(window: tauri::WebviewWindow, local_path: String) -> Re
     #[cfg(not(target_os = "android"))]
     {
         let platform = open_guard::Platform::current();
-        let checked = open_guard::check_local_open(&local_path, platform)?;
+        let look = || {
+            let path = local_path.clone();
+            on_disk(move || open_guard::check_local_open(&path, platform))
+        };
+        let checked = look().await?;
         let request = open_guard::confirm_local_open(&checked.path, checked.how, platform);
         if !open_guard::confirm(&window, request).await? {
             return Ok(false);
@@ -11752,7 +11417,7 @@ async fn local_open_file(window: tauri::WebviewWindow, local_path: String) -> Re
         // The dialog can stay up for minutes: check again what the path is
         // now (which file, its type, size, times and mode), and open nothing
         // if anything changed.
-        if open_guard::check_local_open(&local_path, platform)? != checked {
+        if look().await? != checked {
             return Err("[OPEN_REFUSED] The file changed while the dialog was open; nothing was opened.".into());
         }
         open_guard::launch(&checked.path, checked.how)?;
@@ -11801,7 +11466,7 @@ async fn local_open_in_explorer(local_path: String) -> Result<(), String> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let safe = guard_local_path(&local_path, LocalAccess::Read)?;
+        let safe = on_disk(move || guard_local_path(&local_path)).await?;
         // macOS: `open <folder>` launches an application bundle (`Foo.app` is
         // a folder). `open -R` selects the item in Finder and runs nothing.
         #[cfg(target_os = "macos")]
@@ -11836,6 +11501,26 @@ struct LocalFileEntry {
     is_dir: bool,
     size: u64,
     modified: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct LocalListing {
+    path: String,
+    entries: Vec<LocalFileEntry>,
+}
+
+#[derive(serde::Serialize)]
+struct LocalPlace {
+    path: String,
+    is_dir: bool,
+    /// What it was called there: a link's own name, not that of what it leads to.
+    name: String,
+}
+
+/// Work on this computer's files, which a slow disk or a file server that is away can
+/// hold up: away from the threads that answer everybody.
+async fn on_disk<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -12481,44 +12166,17 @@ fn parse_mobaxterm_sessions(text: &str) -> Result<Vec<ImportedHost>, String> {
 
 #[tauri::command]
 async fn local_create_dir(path: String) -> Result<(), String> {
-    let safe = guard_local_path(&path, LocalAccess::Write)?;
-    std::fs::create_dir_all(&safe).map_err(|e| format!("Failed to create directory: {}", e))
+    on_disk(move || local_path::make_folder(&path)).await
 }
 
 #[tauri::command]
 async fn local_remove(path: String, is_dir: bool) -> Result<(), String> {
-    // `Remove` resolves only the parent: a symlink is deleted itself, never the
-    // file it points to.
-    let safe = guard_local_path(&path, LocalAccess::Remove)?;
-    if std::fs::symlink_metadata(&safe).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-        // A Windows directory link is removed with remove_dir.
-        std::fs::remove_file(&safe)
-            .or_else(|_| std::fs::remove_dir(&safe))
-            .map_err(|e| format!("Failed to remove link: {}", e))
-    } else if is_dir {
-        std::fs::remove_dir_all(&safe).map_err(|e| format!("Failed to remove directory: {}", e))
-    } else {
-        std::fs::remove_file(&safe).map_err(|e| format!("Failed to remove file: {}", e))
-    }
+    on_disk(move || local_path::delete(&path, is_dir)).await
 }
 
 #[tauri::command]
 async fn local_rename(from: String, to: String) -> Result<(), String> {
-    // Moving something away is removing it from where it was (and a symlink is
-    // moved itself, not its target).
-    let safe_from = guard_local_path(&from, LocalAccess::Remove)?;
-    let safe_to = guard_local_path(&to, LocalAccess::Write)?;
-    // Same auto-mkdir-parent UX as sftp_rename: moving a file into a
-    // subfolder that doesn't exist yet would otherwise fail with a
-    // confusing "system cannot find the path specified" / ENOENT.
-    if let Some(parent) = safe_to.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("create destination parent {:?}: {}", parent, e))?;
-        }
-    }
-    std::fs::rename(&safe_from, &safe_to)
-        .map_err(|e| format!("rename {:?} -> {:?}: {}", safe_from, safe_to, e))
+    on_disk(move || local_path::rename(&from, &to)).await
 }
 
 #[tauri::command]
@@ -12559,32 +12217,34 @@ async fn select_local_files() -> Result<Vec<String>, String> {
     }
 }
 
-// Backs the OS-level drag-drop-in handler: `tauri://drag-drop` only gives
-// raw paths, no metadata, so the frontend can't otherwise tell whether a
-// dropped item needs the single-file or the recursive-directory upload
-// command. Through guard_local_path(Read) like every other local command
-// (A-008): both uploads refuse what it refuses, so no drop that could be
-// uploaded is turned away, and the page cannot ask about /proc and the like.
+/// Where a path really is that the user typed, picked or dropped, and whether a
+/// folder is there (a drop says neither). Refused what every local command
+/// refuses: the page cannot ask about /proc and the like (A-008).
 #[tauri::command]
-async fn local_path_is_dir(path: String) -> Result<bool, String> {
-    local_path_is_dir_inner(&path)
+async fn local_resolve(path: String) -> Result<LocalPlace, String> {
+    on_disk(move || {
+        let given = Path::new(&path);
+        let (real, is_dir) = local_path::resolve(given)?;
+        let name = given.file_name().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+        Ok(LocalPlace { path: open_guard::shown_path(&real), is_dir, name })
+    })
+    .await
 }
 
-fn local_path_is_dir_inner(path: &str) -> Result<bool, String> {
-    let safe = guard_local_path(path, LocalAccess::Read)?;
-    let meta = std::fs::metadata(&safe).map_err(|e| format!("Failed to read {}: {}", safe.display(), e))?;
-    Ok(meta.is_dir())
+/// What is in a folder, with the folder's real path: the pane shows that one and
+/// goes on from it, because the commands that act go through no link.
+#[tauri::command]
+async fn local_list_dir(path: String) -> Result<LocalListing, String> {
+    on_disk(move || list_local(&path)).await
 }
 
-#[tauri::command]
-async fn local_list_dir(path: String) -> Result<Vec<LocalFileEntry>, String> {
-    let safe = guard_local_path(&path, LocalAccess::Read)?;
-    if !safe.is_dir() {
-        return Err("Path is not a directory".into());
+fn list_local(path: &str) -> Result<LocalListing, String> {
+    let (dir, _) = local_path::resolve(Path::new(path))?;
+    if dir.parent().is_none() {
+        return Err(format!("Refusing to operate on filesystem root: {path}"));
     }
-
     let mut entries = Vec::new();
-    let read_dir = std::fs::read_dir(&safe).map_err(|e| format!("Failed to read directory: {}", e))?;
+    let read_dir = std::fs::read_dir(&dir).map_err(|e| format!("Failed to read directory: {}", e))?;
 
     for entry in read_dir {
         if let Ok(entry) = entry {
@@ -12592,8 +12252,8 @@ async fn local_list_dir(path: String) -> Result<Vec<LocalFileEntry>, String> {
             let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
             let size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let name = entry.file_name().to_string_lossy().to_string();
-            let full_path = entry.path().to_string_lossy().to_string();
-            
+            let full_path = open_guard::shown_path(&entry.path());
+
             let modified = metadata.as_ref()
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
@@ -12618,7 +12278,7 @@ async fn local_list_dir(path: String) -> Result<Vec<LocalFileEntry>, String> {
         }
     });
 
-    Ok(entries)
+    Ok(LocalListing { path: open_guard::shown_path(&dir), entries })
 }
 
 // ---------------------------------------------------------------------------
@@ -12647,7 +12307,7 @@ fn resolve_node_auth_for_monitor(
                s.key_id,   c.key_id,
                s.auth_type, c.auth_type as cred_auth_type,
                s.proxy_type, s.proxy_host, s.proxy_port,
-               s.legacy_algorithms, c.id, s.jump_host_id
+               c.id, s.jump_host_id
         FROM servers s
         LEFT JOIN credentials c ON s.credential_id = c.id
         WHERE s.id = ?1
@@ -12668,9 +12328,8 @@ fn resolve_node_auth_for_monitor(
     let proxy_type: String = row.get::<_, Option<String>>(10).ok().flatten().unwrap_or_else(|| "none".into());
     let proxy_host: Option<String> = row.get(11).ok().flatten();
     let proxy_port: Option<i32> = row.get(12).ok().flatten();
-    let legacy_algorithms = row.get::<_, i64>(13).map_err(|e| e.to_string())? != 0;
-    let credential_found = row.get::<_, Option<i32>>(14).map_err(|e| e.to_string())?.is_some();
-    let jump_host_id: Option<i32> = row.get(15).map_err(|e| e.to_string())?;
+    let credential_found = row.get::<_, Option<i32>>(13).map_err(|e| e.to_string())?.is_some();
+    let jump_host_id: Option<i32> = row.get(14).map_err(|e| e.to_string())?;
 
     let (username, password, key_id) = if auth_type == "vault" {
         (c_user.unwrap_or_default(), c_pass, c_key)
@@ -12719,7 +12378,7 @@ fn resolve_node_auth_for_monitor(
             let hop_types = ssh_manager::known_key_types(conn, &hop.host, hop_port).map_err(|e| e.to_string())?;
             let (private_key, passphrase) = hop.key.map_or((None, None), |(k, p)| (Some(k), p));
             Some(Box::new(monitor::NodeAuth {
-                policy: ssh_connect::AlgorithmPolicy { legacy: hop.legacy_algorithms, known_key_types: hop_types },
+                policy: ssh_connect::AlgorithmPolicy::of_hop(hop.legacy_algorithms, hop_types),
                 username: if hop.user.trim().is_empty() { "root".into() } else { hop.user },
                 host: hop.host,
                 port: hop_port,
@@ -12736,7 +12395,7 @@ fn resolve_node_auth_for_monitor(
     };
     Ok(monitor::NodeAuth {
         jump,
-        policy: ssh_connect::AlgorithmPolicy { legacy: legacy_algorithms, known_key_types },
+        policy: server_policy(conn, node_id, known_key_types)?,
         host,
         port,
         username: if username.trim().is_empty() { "root".into() } else { username },
@@ -13444,9 +13103,9 @@ pub fn run() {
             local_shell::list_local_shells,
             local_shell::open_local_terminal,
             serial::list_serial_ports, serial::open_serial_terminal, serial::serial_send_break,
-            select_local_folder, select_local_files, local_path_is_dir, local_list_dir,
+            select_local_folder, select_local_files, local_resolve, local_list_dir,
             local_home_dir, local_desktop_dir, local_create_dir, local_remove, local_rename,
-            android_quick_dirs, android_default_local_dir, android::android_keep_alive,
+            android_quick_dirs, android_default_local_dir, android::android_keep_alive, android::android_remote_desktop,
             android::android_screen_privacy, android::android_set_screen_privacy,
             parse_ssh_config,
             parse_client_import,
@@ -13458,12 +13117,19 @@ pub fn run() {
             monitor_resume, monitor_pause, monitor_resume_all, monitor_pause_all,
             monitor_get_settings, monitor_set_settings,
             about::app_info, about::check_for_updates, about::open_external_url,
-            rdp::rdp_connect, rdp::rdp_ack, rdp::rdp_input, rdp::rdp_resize, rdp::rdp_clipboard, rdp::rdp_save_files, rdp::rdp_open_monitors, rdp::rdp_monitor_attach, rdp::rdp_disconnect
+            rdp::rdp_connect, rdp::rdp_ack, rdp::rdp_input, rdp::rdp_resize, rdp::rdp_visible, rdp::rdp_clipboard, rdp::rdp_save_files, rdp::rdp_open_monitors, rdp::rdp_monitor_attach, rdp::rdp_disconnect
         ]))
         // An RDP monitor window that went (its close button, or Rust closing
         // it): its monitor leaves the session's layout. Done here, not by the
         // page, which has no event or close permission (D-006).
         .on_window_event(|window, event| {
+            #[cfg(target_os = "android")]
+            match event {
+                tauri::WindowEvent::Focused(focused) => ANDROID_FOCUSED.store(*focused, std::sync::atomic::Ordering::Relaxed),
+                tauri::WindowEvent::Suspended => window.state::<SshState>().rdp_sessions.app_visible(false),
+                tauri::WindowEvent::Resumed => window.state::<SshState>().rdp_sessions.app_visible(true),
+                _ => {}
+            }
             if let tauri::WindowEvent::Destroyed = event {
                 if let Some((session, monitor)) = rdp::monitor_of_window(window.label()) {
                     window.state::<SshState>().rdp_sessions.detach(&session, monitor);

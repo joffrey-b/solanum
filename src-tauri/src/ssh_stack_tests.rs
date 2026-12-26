@@ -90,7 +90,7 @@ fn strong_algorithms_are_negotiated_first_and_legacy_ones_only_last() {
 }
 
 /// F-076: without the server's legacy setting nothing SHA-1 is offered, and
-/// compression is never negotiated before login.
+/// without its compression one no compression; before login never.
 #[test]
 fn without_the_legacy_setting_no_sha1_algorithm_is_offered() {
     let preferred = build_ssh_client_config(&AlgorithmPolicy::default()).preferred;
@@ -102,10 +102,10 @@ fn without_the_legacy_setting_no_sha1_algorithm_is_offered() {
     assert!(!mac.iter().any(|n| n.starts_with("hmac-sha1")), "{mac:?}");
     assert!(!key.iter().any(|n| n == "ssh-rsa"), "{key:?}");
     assert!(key.iter().any(|n| n == "rsa-sha2-512") && key.iter().any(|n| n == "rsa-sha2-256"));
-    assert_eq!(compression, ["zlib@openssh.com", "none"]);
+    assert_eq!(compression, ["none"]);
     assert!(kex.contains(&"curve25519-sha256") && kex.contains(&"kex-strict-c-v00@openssh.com"));
-    for legacy in [true, false] {
-        let c = build_ssh_client_config(&AlgorithmPolicy { legacy, ..AlgorithmPolicy::default() }).preferred;
+    for (legacy, compress) in [(true, true), (true, false), (false, true), (false, false)] {
+        let c = build_ssh_client_config(&AlgorithmPolicy { legacy, compress, ..AlgorithmPolicy::default() }).preferred;
         assert!(!c.compression.iter().any(|n| n.as_ref() == "zlib"), "pre-auth zlib never offered");
     }
 }
@@ -144,6 +144,68 @@ async fn negotiated(script: crate::ssh_test_server::Script, keys: Vec<russh::key
     client::connect_stream(Arc::new(config), served.stream, handler).await.map_err(|e| e.to_string())?;
     let names = negotiated.lock().unwrap().clone();
     names.ok_or_else(|| "no key exchange finished".to_string())
+}
+
+/// A server's "Compress" setting: with a server that offers all of it (as
+/// OpenSSH does, `zlib` aside), nothing is compressed without it, and with it
+/// both directions are, from the login on.
+#[tokio::test]
+async fn compression_is_negotiated_only_with_the_setting() {
+    use crate::ssh_test_server::{ed25519_key, serve, Script, TestClient};
+    use russh::compression::{Compression, NONE, ZLIB, ZLIB_LEGACY};
+    for theirs in [vec![NONE, ZLIB_LEGACY, ZLIB], vec![ZLIB, ZLIB_LEGACY, NONE]] {
+        for compress in [false, true] {
+            let served = serve(Script { compression: Some(theirs.clone()), ..Script::default() }, vec![ed25519_key(1)]);
+            let (handler, _) = TestClient::new();
+            let settled = Arc::clone(&handler.compression);
+            let config = build_ssh_client_config(&AlgorithmPolicy { compress, ..AlgorithmPolicy::default() });
+            let _handle = client::connect_stream(Arc::new(config), served.stream, handler).await.expect("handshake");
+            let settled = settled.lock().unwrap();
+            let as_asked = match settled[..] {
+                [[Compression::ZlibOpenSSH, Compression::ZlibOpenSSH]] => compress,
+                [[Compression::None, Compression::None]] => !compress,
+                _ => false,
+            };
+            assert!(as_asked, "compress {compress}, the server's {theirs:?}: {settled:?}");
+        }
+    }
+}
+
+/// A server that takes only compressed connections: refused without the
+/// setting, with an error the message to the user is made from, and working in
+/// both directions with it. One that has only `zlib` before login is refused
+/// either way, and the setting is not what it lacks.
+#[tokio::test]
+async fn a_server_that_only_compresses_needs_the_setting() {
+    use crate::ssh_connect::takes_only_compressed;
+    use crate::ssh_test_server::{logged_in_with, Script};
+    use russh::compression::{ZLIB, ZLIB_LEGACY};
+    let policy = |compress| AlgorithmPolicy { compress, ..AlgorithmPolicy::default() };
+    let answer: Vec<u8> = (0..40_000).flat_map(|n| format!("line {n}\n").into_bytes()).collect();
+    let script = || Script { compression: Some(vec![ZLIB_LEGACY]), exec_output: Some(answer.clone()), ..Script::default() };
+
+    let refused = logged_in_with(script(), None, policy(false)).await.err().expect("nothing in common");
+    assert!(takes_only_compressed(&refused), "{refused}");
+    assert!(crate::ssh_connect::legacy_only_offer(&refused).is_none(), "not the legacy setting's business");
+
+    let (conn, seen) = logged_in_with(script(), None, policy(true)).await.expect("with the setting");
+    let mut channel = crate::ssh_connect::open_session_channel(&conn).await.unwrap();
+    let sent: String = (0..20_000).map(|n| format!("echo {n}\n")).collect();
+    crate::remote_exec::send_script(&channel, &sent).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(msg) = channel.wait().await {
+        if let ChannelMsg::Data { data } = msg {
+            out.extend_from_slice(&data);
+        }
+    }
+    assert!(out == answer, "{} of {} bytes came back", out.len(), answer.len());
+    assert!(seen.lock().unwrap().stdin == sent.as_bytes(), "the server got every byte sent");
+
+    for compress in [false, true] {
+        let before_login = Script { compression: Some(vec![ZLIB]), ..Script::default() };
+        let refused = logged_in_with(before_login, None, policy(compress)).await.err().expect("never offered");
+        assert!(!takes_only_compressed(&refused), "{refused}");
+    }
 }
 
 /// Every cipher Solanum offers works on its own (russh 0.67 builds only
@@ -1033,11 +1095,68 @@ async fn live_sftp_roundtrip_with_a_multi_megabyte_file() {
     sftp.remove_dir(dir).await.unwrap();
 }
 
+/// The "Compress" setting against OpenSSH: a command's text and a file come
+/// through whole, both ways, over several re-keys (each starts zlib afresh, and
+/// every other live test runs without it).
+#[tokio::test]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_a_compressed_connection_carries_data_across_re_keys() {
+    use crate::ssh_test_server::TestClient;
+    use russh::compression::Compression;
+    let mut config = build_ssh_client_config(&AlgorithmPolicy { compress: true, ..AlgorithmPolicy::default() });
+    config.limits = russh::Limits::new(1024 * 1024, 1024 * 1024, Duration::from_secs(3600));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", MODERN)).await.expect("tcp connect");
+    let (handler, _) = TestClient::new();
+    let settled = Arc::clone(&handler.compression);
+    let mut handle = client::connect_stream(Arc::new(config), tcp, handler).await.expect("handshake");
+    assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
+
+    let work = async {
+        // Text, which gets much smaller, then bytes that do not.
+        let mut channel = handle.channel_open_session().await.unwrap();
+        channel.exec(true, "seq 1 400000").await.unwrap();
+        let mut out = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            if let ChannelMsg::Data { data } = msg {
+                out.extend_from_slice(&data);
+            }
+        }
+        let expected: String = (1..=400_000).map(|n| format!("{n}\n")).collect();
+        assert!(out == expected.as_bytes(), "{} of {} bytes", out.len(), expected.len());
+
+        let channel = handle.channel_open_session().await.unwrap();
+        channel.request_subsystem(true, "sftp").await.unwrap();
+        let sftp = crate::new_sftp_session(channel.into_stream()).await.unwrap();
+        let data = noise(6 * 1024 * 1024);
+        put(&sftp, "/tmp/solanum-live-compressed.bin", &data).await;
+        let back = sftp.read("/tmp/solanum-live-compressed.bin").await.unwrap();
+        assert!(back == data, "{} of {} bytes came back", back.len(), data.len());
+        sftp.remove_file("/tmp/solanum-live-compressed.bin").await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(120), work).await.expect("all of it, in time");
+
+    let settled = settled.lock().unwrap();
+    assert!(settled.len() >= 4, "re-keyed as it went: {} key exchanges", settled.len());
+    assert!(settled.iter().all(|c| matches!(c, [Compression::ZlibOpenSSH, Compression::ZlibOpenSSH])), "{settled:?}");
+}
+
+/// Bytes zlib cannot shrink, the same at every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x2545F4914F6CDD1Du64;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect()
+}
+
 /// What SFTP moves per second on both kinds of connection that carry it
 /// (batch 7B): the shared one's 2 MiB window and the dedicated `::sftp`
-/// one's 8 MiB, each with the compression Solanum negotiates (the fixture's
-/// sshd takes `zlib@openssh.com`, which then sets the pace) and without
-/// (where the window shows). It asserts only that the bytes come back; the
+/// one's 8 MiB, each with a server's "Compress" setting off (where the window
+/// shows) and on (zlib then sets the pace). It asserts only that the bytes come back; the
 /// speeds are printed (`--nocapture`), to be compared across russh updates.
 /// With `SOLANUM_SSH_CONTAINER` naming the fixture container, started with
 /// `NET_ADMIN` and `tc` in its image (`run-live-tests.sh` does both), it
@@ -1050,12 +1169,9 @@ async fn live_sftp_throughput() {
     const SIZE: usize = 256 * 1024 * 1024;
     let configs = || {
         [("shared connection, 2 MiB window", ConnectionKind::Shared), ("::sftp connection, 8 MiB window", ConnectionKind::Sftp)].into_iter().flat_map(|(label, kind)| {
-            [true, false].map(|compressed| {
-                let mut config = build_ssh_client_config_for(&AlgorithmPolicy::default(), kind);
-                if !compressed {
-                    config.preferred.compression = std::borrow::Cow::Borrowed(&[russh::compression::NONE]);
-                }
-                (format!("{label}, {}", if compressed { "zlib" } else { "no compression" }), config)
+            [true, false].map(|compress| {
+                let config = build_ssh_client_config_for(&AlgorithmPolicy { compress, ..AlgorithmPolicy::default() }, kind);
+                (format!("{label}, {}", if compress { "zlib" } else { "no compression" }), config)
             })
         })
     };
@@ -1111,15 +1227,7 @@ async fn sftp_throughput(label: &str, config: client::Config, size: usize) {
     use russh_sftp::protocol::OpenFlags;
     const BLOCK: usize = 16 * 1024 * 1024;
     assert_eq!(size % BLOCK, 0);
-    let mut state = 0x2545F4914F6CDD1Du64;
-    let block: Vec<u8> = (0..BLOCK)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
+    let block = noise(BLOCK);
     let (mut handle, _) = connect_config(MODERN, false, config).await;
     assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
     let channel = handle.channel_open_session().await.unwrap();
@@ -1364,6 +1472,7 @@ async fn live_files_that_cannot_keep_their_identity_are_written_in_place() {
 /// The folder mirror's options: the replaced version moved to a given place
 /// (kept), or replaced as usual when that place is refused; a new file gets
 /// the given mode.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "needs the Docker sshd fixtures"]
 async fn live_replace_can_keep_the_previous_version() {
@@ -1379,7 +1488,7 @@ async fn live_replace_can_keep_the_previous_version() {
     let mut go_on = |_: u64, _: &[u8]| true;
 
     let keep = ReplaceOptions { allow_replace: true, keep_previous: Some(&kept_at), ..ReplaceOptions::default() };
-    let r = replace_remote_file_with(&sftp, &target, &source.0, &keep, &mut go_on).await;
+    let r = replace_remote_file_with(&sftp, &target, crate::atomic_transfer::Source::Path(&source.0), &keep, &mut go_on).await;
     assert_eq!(r, Ok(Replaced::KeptPrevious { at: kept_at.clone() }));
     assert_eq!(sftp.read(&target).await.unwrap(), b"version 2");
     assert_eq!(sftp.read(&kept_at).await.unwrap(), b"version 1", "the previous version is where it was asked to go");
@@ -1390,23 +1499,29 @@ async fn live_replace_can_keep_the_previous_version() {
     let nowhere = format!("{dir}/no-such-folder/conf.txt");
     let refused = ReplaceOptions { allow_replace: true, keep_previous: Some(&nowhere), ..ReplaceOptions::default() };
     let source3 = LocalSource::new(b"version 3");
-    let r = replace_remote_file_with(&sftp, &target, &source3.0, &refused, &mut go_on).await;
+    let r = replace_remote_file_with(&sftp, &target, crate::atomic_transfer::Source::Path(&source3.0), &refused, &mut go_on).await;
     let Ok(Replaced::KeptPrevious { at }) = r else { panic!("got {r:?}") };
     assert!(at.starts_with(&format!("{dir}/.conf.txt.")) && at.ends_with(".solanum-old"), "{at}");
     assert_eq!(sftp.read(&at).await.unwrap(), b"version 2");
     assert_eq!(sftp.read(&target).await.unwrap(), b"version 3");
     sftp.remove_file(&at).await.unwrap();
 
-    // Nothing to keep for a new file, which gets the mode asked for, as the
+    // Nothing to keep for a new file, which gets the local file's mode, as the
     // server's umask (022 here) allows: 0750 stays, 0777 becomes 0755.
+    let local_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
     let fresh = format!("{dir}/fresh.sh");
-    let new_mode = ReplaceOptions { allow_replace: true, new_file_mode: Some(0o750), keep_previous: Some(&nowhere), finish_in_place: false };
-    let r = replace_remote_file_with(&sftp, &fresh, &source.0, &new_mode, &mut go_on).await;
+    local_mode(0o750);
+    let new_mode = ReplaceOptions { allow_replace: true, keep_mode: true, keep_previous: Some(&nowhere), finish_in_place: false };
+    let r = replace_remote_file_with(&sftp, &fresh, crate::atomic_transfer::Source::Path(&source.0), &new_mode, &mut go_on).await;
     assert_eq!(r, Ok(Replaced::New));
     assert_eq!(sftp.metadata(&fresh).await.unwrap().permissions.unwrap() & 0o7777, 0o750);
     let wide = format!("{dir}/wide.txt");
-    let wide_mode = ReplaceOptions { allow_replace: true, new_file_mode: Some(0o777), ..ReplaceOptions::default() };
-    replace_remote_file_with(&sftp, &wide, &source.0, &wide_mode, &mut go_on).await.unwrap();
+    local_mode(0o777);
+    let wide_mode = ReplaceOptions { allow_replace: true, keep_mode: true, ..ReplaceOptions::default() };
+    replace_remote_file_with(&sftp, &wide, crate::atomic_transfer::Source::Path(&source.0), &wide_mode, &mut go_on).await.unwrap();
     assert_eq!(sftp.metadata(&wide).await.unwrap().permissions.unwrap() & 0o7777, 0o755, "never wider than the umask allows");
     assert_eq!(listing(&sftp, &dir).await, vec!["conf.txt", "fresh.sh", "kept", "wide.txt"], "no part or aside file is left");
 }
@@ -1424,7 +1539,7 @@ async fn live_a_file_written_in_place_is_finished_despite_a_stop() {
     let source = LocalSource::new(&payload);
     let finish = ReplaceOptions { allow_replace: true, finish_in_place: true, ..ReplaceOptions::default() };
     let mut chunks = 0;
-    let r = replace_remote_file_with(&sftp, root_owned, &source.0, &finish, &mut |_: u64, _: &[u8]| {
+    let r = replace_remote_file_with(&sftp, root_owned, crate::atomic_transfer::Source::Path(&source.0), &finish, &mut |_: u64, _: &[u8]| {
         chunks += 1;
         false
     })
@@ -1434,7 +1549,7 @@ async fn live_a_file_written_in_place_is_finished_despite_a_stop() {
     assert!(sftp.read(root_owned).await.unwrap() == payload, "the whole file is there");
 
     let cancel = ReplaceOptions { allow_replace: true, ..ReplaceOptions::default() };
-    let r = replace_remote_file_with(&sftp, root_owned, &source.0, &cancel, &mut |_: u64, _: &[u8]| false).await;
+    let r = replace_remote_file_with(&sftp, root_owned, crate::atomic_transfer::Source::Path(&source.0), &cancel, &mut |_: u64, _: &[u8]| false).await;
     assert_eq!(r, Err(ReplaceError::Cancelled), "a user's cancel still stops it");
     put(&sftp, root_owned, b"written by tester").await;
 }
@@ -1739,7 +1854,7 @@ async fn running_mirror(
     let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
-    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), spec).await.expect("mirror starts");
+    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), spec, None).await.expect("mirror starts");
     let watching = within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "watching" || s == "error")).await;
     assert!(watching, "the mirror reaches the watching state");
     assert!(
@@ -1747,7 +1862,87 @@ async fn running_mirror(
         "mirror failed: {:?}",
         seen.lock().unwrap().logs
     );
+    // Its second look at the folder is over too: a change from here on is
+    // the watcher's alone.
+    assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
     (map, id, seen)
+}
+
+/// The first line a mirror logged of this kind: its path and message.
+fn logged(seen: &Mutex<MirrorSeen>, event: &str) -> Option<(Option<String>, String)> {
+    let seen = seen.lock().unwrap();
+    seen.logs.iter().find(|(e, _, _)| e == event).map(|(_, path, message)| (path.clone(), message.clone().unwrap_or_default()))
+}
+
+/// The paths a mirror logged this kind of line for, sorted.
+fn logged_paths(seen: &Mutex<MirrorSeen>, event: &str) -> Vec<String> {
+    let mut paths: Vec<String> =
+        seen.lock().unwrap().logs.iter().filter(|(e, _, _)| e == event).filter_map(|(_, path, _)| path.clone()).collect();
+    paths.sort();
+    paths
+}
+
+/// A mirror that runs `hook` with each line it logs, and each state it reaches
+/// (`state:watching`), from its own task, before it goes on: a change made
+/// there falls exactly between two of its steps. `port`: the fixture, or a
+/// link to it.
+async fn hooked_mirror(
+    port: u16,
+    spec: crate::mirror::MirrorSpec,
+    hook: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+) -> (crate::mirror::MirrorMap, String, Arc<Mutex<MirrorSeen>>) {
+    hooked_mirror_after(port, spec, None, hook).await
+}
+
+/// `hooked_mirror`, after a preview that saw `seen_before`.
+async fn hooked_mirror_after(
+    port: u16,
+    spec: crate::mirror::MirrorSpec,
+    seen_before: Option<crate::mirror::Seen>,
+    hook: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+) -> (crate::mirror::MirrorMap, String, Arc<Mutex<MirrorSeen>>) {
+    let (mut handle, _) = connect_config(port, false, build_ssh_client_config(&AlgorithmPolicy::default())).await;
+    assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
+    let map: crate::mirror::MirrorMap = Arc::default();
+    let (mut events, seen) = mirror_recorder();
+    let hook = Arc::new(hook);
+    let (record, on_state, reached) = (Arc::clone(&events.update), Arc::clone(&hook), Mutex::new(String::new()));
+    events.update = Arc::new(move |status: &crate::mirror::MirrorStatus| {
+        record(status);
+        if std::mem::replace(&mut *reached.lock().unwrap(), status.state.clone()) != status.state {
+            on_state(&format!("state:{}", status.state), None);
+        }
+    });
+    let record = Arc::clone(&events.log);
+    events.log = Arc::new(move |session: &str, entry: &crate::mirror::MirrorLogEntry<'_>| {
+        record(session, entry);
+        hook(entry.event, entry.path.as_deref());
+    });
+    let id = crate::mirror::start(events, "s1".into(), Arc::new(crate::ssh_connect::Conn::new(handle)), Arc::clone(&map), spec, seen_before)
+        .await
+        .expect("mirror starts");
+    (map, id, seen)
+}
+
+/// Do something on the server from a mirror's hook, which is not async.
+fn now<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
+}
+
+/// Every file of the mirror's trash, without its stamp folder.
+async fn trashed(sftp: &russh_sftp::client::SftpSession, remote: &str) -> Vec<String> {
+    let mut files: Vec<String> = remote_files(sftp, &format!("{remote}/.solanum-trash"))
+        .await
+        .into_iter()
+        .filter_map(|p| p.split_once('/').map(|(_, rel)| rel.to_string()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Every file of a mirrored server folder, the trash aside.
+async fn mirrored(sftp: &russh_sftp::client::SftpSession, remote: &str) -> Vec<String> {
+    remote_files(sftp, remote).await.into_iter().filter(|p| !p.starts_with(".solanum-trash")).collect()
 }
 
 /// Content of a remote file, or None when it is missing.
@@ -1835,7 +2030,7 @@ fn local_files(dir: &std::path::Path) -> Vec<String> {
             if kind.is_dir() {
                 stack.push(e.path());
             } else {
-                out.push(e.path().strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"));
+                out.push(e.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned());
             }
         }
     }
@@ -2005,7 +2200,7 @@ async fn live_mirror_stamps_uploads_with_the_local_mtime() {
 
     // A second start finds nothing to do.
     let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
-    let report = crate::mirror::dry_run(handle, mirror_spec(&local, &remote)).await.unwrap();
+    let (report, _) = crate::mirror::dry_run(handle, mirror_spec(&local, &remote)).await.unwrap();
     assert!(report.entries.is_empty(), "{:?}", report.entries);
     let _ = std::fs::remove_dir_all(&local);
 }
@@ -2031,7 +2226,7 @@ async fn live_mirror_leaves_alone_what_it_could_not_check() {
     let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let report = crate::mirror::dry_run(handle, mirror_spec(&local, &remote)).await;
     sftp.set_metadata(&locked, crate::mode_change(0o755)).await.unwrap();
-    let report = report.unwrap();
+    let (report, _) = report.unwrap();
     assert!(
         !report.entries.iter().any(|e| e.path == "locked/x.txt"),
         "a file that could not be checked is not uploaded over: {:?}",
@@ -2071,7 +2266,7 @@ async fn live_mirror_sees_a_change_made_as_it_reports_watching() {
         }
         record(status);
     });
-    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote)).await.expect("mirror starts");
+    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote), None).await.expect("mirror starts");
     assert!(within(WATCHER_WAIT, || written.load(SeqCst)).await, "never watching: {:?}", seen.lock().unwrap().logs);
     let arrived = remote_becomes(&sftp, &format!("{remote}/at-watching.txt"), Some(&b"made as it said watching"[..]), WATCHER_WAIT).await;
     assert!(arrived, "a file made as the mirror said watching was missed: {:?}", seen.lock().unwrap().logs);
@@ -2316,7 +2511,7 @@ async fn live_mirror_stop_returns_on_a_frozen_link() {
     assert!(handle.authenticate_password(USER, PASSWORD).await.unwrap().success());
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
-    let id = crate::mirror::start(events, "s1".into(), Arc::new(crate::ssh_connect::Conn::new(handle)), Arc::clone(&map), mirror_spec(&local, &remote))
+    let id = crate::mirror::start(events, "s1".into(), Arc::new(crate::ssh_connect::Conn::new(handle)), Arc::clone(&map), mirror_spec(&local, &remote), None)
         .await
         .unwrap();
     assert!(within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "watching")).await);
@@ -2362,7 +2557,7 @@ async fn live_mirror_stop_during_the_initial_sync_leaves_the_server_file_whole()
     let handle = Arc::new(crate::ssh_connect::Conn::new(logged_in(MODERN, false).await));
     let map: crate::mirror::MirrorMap = Arc::default();
     let (events, seen) = mirror_recorder();
-    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote)).await.unwrap();
+    let id = crate::mirror::start(events, "s1".into(), handle, Arc::clone(&map), mirror_spec(&local, &remote), None).await.unwrap();
     assert!(within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "initial-sync")).await);
     let started = std::time::Instant::now();
     crate::mirror::stop(&map, &id).await.unwrap();
@@ -2480,6 +2675,615 @@ async fn live_a_normal_host_keeps_every_feature() {
     assert!(shell_prints(&mut shell, "alive-42").await);
 }
 
+/// BACKLOG 31: a file changed, created, renamed or deleted here while the
+/// first sync runs reaches the server once the mirror watches, with soft
+/// delete on and off. The versions replaced were the user's own: no copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_catches_up_with_its_first_sync() {
+    let (_handle, sftp) = sftp_session().await;
+    for soft_delete in [true, false] {
+        let remote = fresh_dir(&sftp, "mirror-catch-up").await;
+        let local = local_dir("catch-up");
+        std::fs::create_dir_all(local.join("dir/sub")).unwrap();
+        for file in ["same.txt", "gone.txt", "old-name.txt", "dir/sub/x.txt"] {
+            std::fs::write(local.join(file), file).unwrap();
+            sftp.create_dir(format!("{remote}/dir")).await.ok();
+            sftp.create_dir(format!("{remote}/dir/sub")).await.ok();
+            put(&sftp, &format!("{remote}/{file}"), file.as_bytes()).await;
+        }
+        std::fs::write(local.join("sent.txt"), b"first").unwrap();
+        std::fs::write(local.join("waiting.txt"), b"first").unwrap();
+        let mut spec = mirror_spec(&local, &remote);
+        spec.soft_delete = soft_delete;
+        let l = local.clone();
+        let (map, id, seen) = hooked_mirror(MODERN, spec, move |event, path| match (event, path) {
+            ("scan-done", _) => {
+                std::fs::write(l.join("same.txt"), b"edited").unwrap();
+                std::fs::write(l.join("waiting.txt"), b"edited before its turn").unwrap();
+                std::fs::write(l.join("new.txt"), b"new").unwrap();
+                std::fs::remove_file(l.join("gone.txt")).unwrap();
+                std::fs::rename(l.join("old-name.txt"), l.join("new-name.txt")).unwrap();
+                std::fs::rename(l.join("dir"), l.join("moved")).unwrap();
+            }
+            ("upload", Some("sent.txt")) if std::fs::read(l.join("sent.txt")).unwrap() == b"first" => {
+                std::fs::write(l.join("sent.txt"), b"edited after it went up").unwrap();
+            }
+            _ => {}
+        })
+        .await;
+        assert!(
+            remote_becomes(&sftp, &format!("{remote}/gone.txt"), None, WATCHER_WAIT).await,
+            "the deletion arrives: {:?}",
+            seen.lock().unwrap().logs
+        );
+        let done = ["moved/sub/x.txt", "new-name.txt", "new.txt", "same.txt", "sent.txt", "waiting.txt"];
+        for _ in 0..100 {
+            if mirrored(&sftp, &remote).await == done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(mirrored(&sftp, &remote).await, done, "{:?}", seen.lock().unwrap().logs);
+        for file in done {
+            assert_eq!(remote_content(&sftp, &format!("{remote}/{file}")).await, Some(std::fs::read(local.join(file)).unwrap()), "{file}");
+        }
+        assert_eq!(logged_paths(&seen, "upload").iter().filter(|p| *p == "waiting.txt").count(), 1, "sent once, as it was by then");
+        assert!(logged_paths(&seen, "upload-fail").is_empty(), "{:?}", seen.lock().unwrap().logs);
+        let kept: &[&str] = if soft_delete { &["dir/sub/x.txt", "gone.txt", "old-name.txt"] } else { &[] };
+        assert_eq!(trashed(&sftp, &remote).await, kept, "deleted files only");
+        crate::mirror::stop(&map, &id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&local);
+    }
+}
+
+/// BACKLOG 31: a first sync nobody disturbs has nothing to catch up with.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_an_undisturbed_first_sync_is_not_done_twice() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-undisturbed").await;
+    let local = local_dir("undisturbed");
+    for i in 0..20 {
+        std::fs::write(local.join(format!("up{i}.txt")), format!("{i}")).unwrap();
+        put(&sftp, &format!("{remote}/down{i}.txt"), format!("{i}").as_bytes()).await;
+    }
+    let mut spec = mirror_spec(&local, &remote);
+    spec.conflict_resolution = "remote".into();
+    std::fs::write(local.join("both.txt"), b"mine").unwrap();
+    put(&sftp, &format!("{remote}/both.txt"), b"the server's").await;
+    let (map, id, seen) = running_mirror(spec).await;
+    let (_, compared) = logged(&seen, "compared").unwrap();
+    assert!(compared.contains("0 files changed, 0 new, 0 deleted, 0 left alone"), "{compared}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (uploaded, downloaded, deleted) =
+        seen.lock().unwrap().last.as_ref().map(|s| (s.uploaded, s.downloaded, s.deleted)).unwrap();
+    // The watcher was armed after the last download: it reports none of them.
+    assert_eq!((downloaded, deleted), (21, 0));
+    assert_eq!(uploaded, 20, "{:?}", seen.lock().unwrap().logs);
+    assert_eq!(trashed(&sftp, &remote).await, Vec::<String>::new());
+    assert_eq!(std::fs::read(local.join("both.txt")).unwrap(), b"the server's");
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// BACKLOG 31: what the first sync left alone (a server file it could not
+/// check, a name taken on the server meanwhile) is not touched by a change
+/// made during it. The user's next save while it watches replaces it, and
+/// then the version the user never had goes to the trash, once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_leaves_alone_what_its_first_sync_did() {
+    let (_handle, sftp) = sftp_session().await;
+    let sftp = Arc::new(sftp);
+    for soft_delete in [true, false] {
+        let _ = sftp.set_metadata("/tmp/solanum-live-mirror-left-alone/locked", crate::mode_change(0o755)).await;
+        let remote = fresh_dir(&sftp, "mirror-left-alone").await;
+        let locked = format!("{remote}/locked");
+        sftp.create_dir(&locked).await.unwrap();
+        put(&sftp, &format!("{locked}/x.txt"), b"never checked").await;
+        sftp.set_metadata(&locked, crate::mode_change(0o000)).await.unwrap();
+        let local = local_dir("left-alone");
+        std::fs::create_dir_all(local.join("locked")).unwrap();
+        std::fs::write(local.join("locked/x.txt"), b"mine").unwrap();
+        std::fs::write(local.join("locked/y.txt"), b"mine").unwrap();
+        std::fs::write(local.join("taken.txt"), b"mine").unwrap();
+
+        let mut spec = mirror_spec(&local, &remote);
+        spec.soft_delete = soft_delete;
+        let (l, r, s) = (local.clone(), remote.clone(), Arc::clone(&sftp));
+        let (map, id, seen) = hooked_mirror(MODERN, spec, move |event, _| {
+            if event == "scan-done" {
+                now(async {
+                    s.set_metadata(format!("{r}/locked"), crate::mode_change(0o755)).await.unwrap();
+                    put(&s, &format!("{r}/taken.txt"), b"somebody else's").await;
+                });
+                std::fs::write(l.join("locked/x.txt"), b"saved meanwhile").unwrap();
+                std::fs::remove_file(l.join("locked/y.txt")).unwrap();
+                std::fs::write(l.join("taken.txt"), b"saved meanwhile").unwrap();
+            }
+        })
+        .await;
+        assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let logs = || seen.lock().unwrap().logs.clone();
+        assert_eq!(remote_content(&sftp, &format!("{locked}/x.txt")).await.as_deref(), Some(&b"never checked"[..]), "{:?}", logs());
+        assert_eq!(remote_content(&sftp, &format!("{remote}/taken.txt")).await.as_deref(), Some(&b"somebody else's"[..]), "{:?}", logs());
+        assert_eq!(trashed(&sftp, &remote).await, Vec::<String>::new());
+
+        for save in ["another save", "and another"] {
+            for file in ["locked/x.txt", "taken.txt"] {
+                std::fs::write(local.join(file), save).unwrap();
+                assert!(remote_becomes(&sftp, &format!("{remote}/{file}"), Some(save.as_bytes()), WATCHER_WAIT).await, "{file}: {:?}", logs());
+            }
+        }
+        let kept: &[&str] = if soft_delete { &["locked/x.txt", "taken.txt"] } else { &[] };
+        assert_eq!(trashed(&sftp, &remote).await, kept, "the first save alone keeps a copy: {:?}", logs());
+        crate::mirror::stop(&map, &id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&local);
+    }
+}
+
+/// BACKLOG 31, the data loss: a file saved here after the first sync decided
+/// to download over it is not replaced. "Server wins": both versions stay, and
+/// the next save keeps the server's in the trash. "Newer wins": the save is
+/// the newer one now, and goes up the same way. One deleted here meanwhile
+/// does not come back, and stays on the server.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_never_downloads_over_a_save() {
+    let (_handle, sftp) = sftp_session().await;
+    for mode in ["remote", "newer"] {
+        let remote = fresh_dir(&sftp, "mirror-over-a-save").await;
+        let local = local_dir("over-a-save");
+        for file in ["saved.txt", "deleted.txt", "plain.txt"] {
+            std::fs::write(local.join(file), b"from 2001").unwrap();
+            filetime::set_file_mtime(local.join(file), filetime::FileTime::from_unix_time(1_000_000_000, 0)).unwrap();
+            put(&sftp, &format!("{remote}/{file}"), b"the server's version").await;
+        }
+        let mut spec = mirror_spec(&local, &remote);
+        spec.conflict_resolution = mode.into();
+        let l = local.clone();
+        let (map, id, seen) = hooked_mirror(MODERN, spec, move |event, _| {
+            if event == "scan-done" {
+                std::fs::write(l.join("saved.txt"), b"an hour of work").unwrap();
+                std::fs::remove_file(l.join("deleted.txt")).unwrap();
+            }
+        })
+        .await;
+        assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+        let logs = || seen.lock().unwrap().logs.clone();
+        assert_eq!(std::fs::read(local.join("saved.txt")).unwrap(), b"an hour of work");
+        assert_eq!(std::fs::read(local.join("plain.txt")).unwrap(), b"the server's version", "one nobody touched is replaced");
+        let saved = format!("{remote}/saved.txt");
+        if mode == "remote" {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert_eq!(remote_content(&sftp, &saved).await.as_deref(), Some(&b"the server's version"[..]), "{:?}", logs());
+            assert_eq!(logged_paths(&seen, "conflict"), vec!["deleted.txt", "saved.txt", "saved.txt"], "named again at the end");
+            std::fs::write(local.join("saved.txt"), b"an hour of work, again").unwrap();
+        }
+        let mine = std::fs::read(local.join("saved.txt")).unwrap();
+        assert!(remote_becomes(&sftp, &saved, Some(&mine), WATCHER_WAIT).await, "{mode}: {:?}", logs());
+        // Twice if the debouncer reports one save twice: when it wakes for the
+        // first of a write's events before the last one has settled.
+        let only_the_save = |uploads: Vec<String>| !uploads.is_empty() && uploads.iter().all(|path| path == "saved.txt");
+        assert!(within(WATCHER_WAIT, || only_the_save(logged_paths(&seen, "upload"))).await, "{mode}: {:?}", logs());
+        assert_eq!(trashed(&sftp, &remote).await, vec!["saved.txt"], "{mode}: {:?}", logs());
+        assert!(!local.join("deleted.txt").exists());
+        assert_eq!(remote_content(&sftp, &format!("{remote}/deleted.txt")).await.as_deref(), Some(&b"the server's version"[..]));
+        assert_eq!(local_files(&local), vec!["plain.txt", "saved.txt"], "no part file left");
+        crate::mirror::stop(&map, &id).await.unwrap();
+        let _ = std::fs::remove_dir_all(&local);
+    }
+}
+
+/// BACKLOG 31: a file edited right after the first sync downloaded it goes
+/// up; one that is gone by the comparison stays on the server, and the log says
+/// so. Also when the watcher reports that deletion after it (review round 1),
+/// or the one of its folder.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_a_download_that_is_gone_at_once_stays_on_the_server() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-came-and-went").await;
+    sftp.create_dir(format!("{remote}/sub")).await.unwrap();
+    for file in ["edited.txt", "quarantined.txt", "late.txt", "sub/only.txt"] {
+        put(&sftp, &format!("{remote}/{file}"), b"the only copy").await;
+    }
+    let local = local_dir("came-and-went");
+    let l = local.clone();
+    let (map, id, seen) = hooked_mirror(MODERN, mirror_spec(&local, &remote), move |event, path| match (event, path) {
+        ("download", Some("edited.txt")) => std::fs::write(l.join("edited.txt"), b"edited").unwrap(),
+        ("download", Some("quarantined.txt")) => std::fs::remove_file(l.join("quarantined.txt")).unwrap(),
+        // The watcher is armed: it sees these.
+        ("state:watching", _) => {
+            std::fs::remove_file(l.join("late.txt")).unwrap();
+            std::fs::remove_dir_all(l.join("sub")).unwrap();
+        }
+        _ => {}
+    })
+    .await;
+    assert!(remote_becomes(&sftp, &format!("{remote}/edited.txt"), Some(b"edited"), WATCHER_WAIT).await, "{:?}", seen.lock().unwrap().logs);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let logs = || seen.lock().unwrap().logs.clone();
+    assert_eq!(mirrored(&sftp, &remote).await, vec!["edited.txt", "late.txt", "quarantined.txt", "sub/only.txt"], "{:?}", logs());
+    assert_eq!(logged_paths(&seen, "kept"), vec!["late.txt", "quarantined.txt", "sub", "sub/only.txt"]);
+    assert_eq!(trashed(&sftp, &remote).await, Vec::<String>::new());
+    // Once it was here again, deleting it is a deletion like any other.
+    std::fs::write(local.join("late.txt"), b"back").unwrap();
+    assert!(remote_becomes(&sftp, &format!("{remote}/late.txt"), Some(b"back"), WATCHER_WAIT).await, "{:?}", logs());
+    std::fs::remove_file(local.join("late.txt")).unwrap();
+    assert!(remote_becomes(&sftp, &format!("{remote}/late.txt"), None, WATCHER_WAIT).await, "{:?}", logs());
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// BACKLOG 31: a folder that became a link during the first sync is not a
+/// deletion of what was in it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_a_folder_that_became_a_link_deletes_nothing() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-became-a-link").await;
+    let local = local_dir("became-a-link");
+    std::fs::create_dir_all(local.join("dir")).unwrap();
+    std::fs::write(local.join("dir/x.txt"), b"x").unwrap();
+    let l = local.clone();
+    let (map, id, seen) = hooked_mirror(MODERN, mirror_spec(&local, &remote), move |event, path| {
+        if (event, path) == ("upload", Some("dir/x.txt")) {
+            std::fs::remove_dir_all(l.join("dir")).unwrap();
+            std::os::unix::fs::symlink("/nowhere/at/all", l.join("dir")).unwrap();
+        }
+    })
+    .await;
+    assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(mirrored(&sftp, &remote).await, vec!["dir/x.txt"], "{:?}", seen.lock().unwrap().logs);
+    assert_eq!(logged_paths(&seen, "kept"), vec!["dir/x.txt"], "and the log says so");
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// Review round 1: a folder swapped for a link once it was walked (by the
+/// scan, then by the comparison at the end) sends nothing through the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_sends_nothing_through_a_folder_swapped_for_a_link() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-swapped").await;
+    let (local, outside) = (local_dir("swapped"), local_dir("swapped-outside"));
+    for folder in ["first", "second"] {
+        std::fs::create_dir_all(local.join(folder)).unwrap();
+        std::fs::create_dir_all(outside.join(folder)).unwrap();
+        std::fs::write(outside.join(folder).join("x.txt"), b"a secret").unwrap();
+    }
+    std::fs::write(local.join("first/x.txt"), b"x").unwrap();
+    std::fs::write(local.join("plain.txt"), b"plain").unwrap();
+    let (l, o) = (local.clone(), outside.clone());
+    let swap = move |folder: &str| {
+        std::fs::remove_dir_all(l.join(folder)).unwrap();
+        std::os::unix::fs::symlink(o.join(folder), l.join(folder)).unwrap();
+    };
+    let l = local.clone();
+    let (map, id, seen) = hooked_mirror(MODERN, mirror_spec(&local, &remote), move |event, _| match event {
+        "scan-done" => {
+            swap("first");
+            std::fs::write(l.join("second/x.txt"), b"new").unwrap();
+        }
+        "compared" => swap("second"),
+        _ => {}
+    })
+    .await;
+    assert!(within(WATCHER_WAIT, || logged_paths(&seen, "upload-fail").len() == 2).await, "{:?}", seen.lock().unwrap().logs);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let logs = seen.lock().unwrap().logs.clone();
+    assert_eq!(logged_paths(&seen, "upload-fail"), vec!["first/x.txt", "second/x.txt"], "{logs:?}");
+    assert_eq!(mirrored(&sftp, &remote).await, vec!["plain.txt"], "{logs:?}");
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// Review round 2: a file to send is checked when it is opened, however long the
+/// server's answers take until then: a folder swapped for a link meanwhile, by
+/// another user of a shared folder, sends nothing of what is behind the link.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_a_folder_swapped_while_the_server_answers_sends_nothing() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-swapped-late").await;
+    let (local, outside) = (local_dir("swapped-late"), local_dir("swapped-late-outside"));
+    std::fs::create_dir_all(local.join("dir")).unwrap();
+    std::fs::write(local.join("dir/x.txt"), b"mine").unwrap();
+    std::fs::write(outside.join("x.txt"), b"a secret").unwrap();
+    let link = freezable_link_to(MODERN).await;
+    let frozen = Arc::clone(&link.frozen);
+    let (map, id, seen) = hooked_mirror(link.port, mirror_spec(&local, &remote), move |event, _| {
+        if event == "scan-done" {
+            frozen.store(true, SeqCst);
+        }
+    })
+    .await;
+    assert!(within(WATCHER_WAIT, || seen.lock().unwrap().states.iter().any(|s| s == "initial-sync")).await);
+    // Its first question to the server waits for an answer.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::rename(local.join("dir"), outside.join("moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, local.join("dir")).unwrap();
+    link.frozen.store(false, SeqCst);
+    assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+    let logs = seen.lock().unwrap().logs.clone();
+    assert_eq!(mirrored(&sftp, &remote).await, Vec::<String>::new(), "{logs:?}");
+    assert_eq!(logged_paths(&seen, "upload-fail"), vec!["dir/x.txt"], "{logs:?}");
+    assert!(!listing(&sftp, &format!("{remote}/dir")).await.iter().any(|n| n.contains(".solanum-part")));
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// Review rounds 1 and 3: "Remote wins" replaces the files the preview said it
+/// would, as they were then, whatever their length and time say. A file saved
+/// or put there since, before the start or while it scans, stays, and so does
+/// one the preview did not list; the server keeps its version of each, and the
+/// next save keeps that one in the trash.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_remote_wins_only_over_what_the_preview_saw() {
+    let (handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-since-preview").await;
+    let local = local_dir("since-preview");
+    let mtime = |file: &str, secs: i64| {
+        filetime::set_file_mtime(local.join(file), filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    };
+    let theirs = b"the server's version";
+    let replaced = ["future.txt", "plain.txt", "same-length.txt"];
+    let listed = ["after-preview.txt", "during-scan.txt", "moved-over.txt"];
+    let unlisted = ["edited.txt", "new-there.txt"];
+    for file in replaced.iter().chain(&listed) {
+        std::fs::write(local.join(file), b"mine").unwrap();
+        put(&sftp, &format!("{remote}/{file}"), theirs).await;
+    }
+    std::fs::write(local.join("same-length.txt"), b"THE SERVER'S VERSION").unwrap();
+    mtime("same-length.txt", 1_000_000_000);
+    mtime("moved-over.txt", 1_000_000_000);
+    mtime("future.txt", 4_000_000_000);
+    // The same on both sides while it looks.
+    for file in unlisted {
+        std::fs::write(local.join(file), theirs).unwrap();
+        put(&sftp, &format!("{remote}/{file}"), theirs).await;
+    }
+    let mut spec = mirror_spec(&local, &remote);
+    spec.conflict_resolution = "remote".into();
+    let (report, preview) = crate::mirror::dry_run(Arc::new(crate::ssh_connect::Conn::new(handle)), spec).await.unwrap();
+    assert_eq!((report.entry_count, report.download_modified), (6, 6), "{:?}", report.entries);
+
+    std::fs::write(local.join("after-preview.txt"), b"an hour of work").unwrap();
+    std::fs::write(local.join("moving.tmp"), b"MINE").unwrap();
+    mtime("moving.tmp", 1_000_000_000);
+    std::fs::rename(local.join("moving.tmp"), local.join("moved-over.txt")).unwrap();
+    std::fs::write(local.join("edited.txt"), b"edited since").unwrap();
+    put(&sftp, &format!("{remote}/new-there.txt"), b"another version there").await;
+    let l = local.clone();
+    let (map, id, seen) = hooked_mirror_after(MODERN, preview.spec, Some(preview.seen), move |event, _| {
+        if event == "scan-start" {
+            std::fs::write(l.join("during-scan.txt"), b"another hour").unwrap();
+        }
+    })
+    .await;
+    assert!(within(WATCHER_WAIT, || logged(&seen, "compared").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let logs = || seen.lock().unwrap().logs.clone();
+    for file in replaced {
+        assert_eq!(std::fs::read(local.join(file)).unwrap(), theirs, "{file}: {:?}", logs());
+    }
+    let kept: [(&str, &[u8], &[u8]); 5] = [
+        ("after-preview.txt", b"an hour of work", theirs),
+        ("during-scan.txt", b"another hour", theirs),
+        ("edited.txt", b"edited since", theirs),
+        ("moved-over.txt", b"MINE", theirs),
+        ("new-there.txt", theirs, b"another version there"),
+    ];
+    for (file, here, there) in kept {
+        assert_eq!(std::fs::read(local.join(file)).unwrap(), here, "{file}: {:?}", logs());
+        assert_eq!(remote_content(&sftp, &format!("{remote}/{file}")).await.as_deref(), Some(there), "{file}: {:?}", logs());
+    }
+    let left_alone: Vec<&str> = kept.iter().map(|(file, ..)| *file).collect();
+    for event in ["scan-skip", "conflict"] {
+        assert_eq!(logged_paths(&seen, event), left_alone, "{event}");
+    }
+    std::fs::write(local.join("during-scan.txt"), b"saved again").unwrap();
+    assert!(remote_becomes(&sftp, &format!("{remote}/during-scan.txt"), Some(b"saved again"), WATCHER_WAIT).await, "{:?}", logs());
+    assert_eq!(trashed(&sftp, &remote).await, vec!["during-scan.txt"], "{:?}", logs());
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// Review round 1: a version the trash cannot take stays beside the file, and
+/// the log says where; a name with a backslash, which would be read as another
+/// file's, is left alone on both sides, under its own name in the log.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_keeps_a_version_the_trash_cannot_take() {
+    let (_handle, sftp) = sftp_session().await;
+    let trash = "/tmp/solanum-live-mirror-no-trash/.solanum-trash";
+    let _ = sftp.set_metadata(trash, crate::mode_change(0o755)).await;
+    let remote = fresh_dir(&sftp, "mirror-no-trash").await;
+    sftp.create_dir(trash).await.expect("the folder fresh_dir makes");
+    sftp.set_metadata(trash, crate::mode_change(0o555)).await.unwrap();
+    put(&sftp, &format!("{remote}/both.txt"), b"never seen here").await;
+    put(&sftp, &format!("{remote}/odd\\name.txt"), b"odd").await;
+    let local = local_dir("no-trash");
+    std::fs::write(local.join("both.txt"), b"mine").unwrap();
+    std::fs::write(local.join("here\\name.txt"), b"odd").unwrap();
+    let (map, id, seen) = running_mirror(mirror_spec(&local, &remote)).await;
+    let logs = seen.lock().unwrap().logs.clone();
+    assert_eq!(remote_content(&sftp, &format!("{remote}/both.txt")).await.as_deref(), Some(&b"mine"[..]), "{logs:?}");
+    let names = listing(&sftp, &remote).await;
+    let aside: Vec<&String> = names.iter().filter(|n| n.starts_with(".both.txt.") && n.ends_with(".solanum-old")).collect();
+    assert_eq!(aside.len(), 1, "{names:?}");
+    assert_eq!(remote_content(&sftp, &format!("{remote}/{}", aside[0])).await.as_deref(), Some(&b"never seen here"[..]));
+    let (_, message) = logged(&seen, "upload").unwrap();
+    assert!(message.contains("the trash cannot take it") && message.contains(aside[0].as_str()), "{message}");
+    assert_eq!(logged_paths(&seen, "scan-skip"), vec!["here\\name.txt", "odd\\name.txt"], "{logs:?}");
+    assert_eq!(local_files(&local), vec!["both.txt", "here\\name.txt"]);
+    assert!(!listing(&sftp, &remote).await.iter().any(|n| n.starts_with("here")));
+    crate::mirror::stop(&map, &id).await.unwrap();
+    sftp.set_metadata(trash, crate::mode_change(0o755)).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// Review round 1: a folder made as the mirror starts to watch, whose files the
+/// watcher misses (it sees the folder, and begins to watch inside only then).
+/// The end of the first sync meets it first and sends what is in it, so the
+/// server has the folder when its event comes: it is walked all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_a_folder_made_as_it_starts_to_watch_arrives_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-made-meanwhile").await;
+    let local = local_dir("made-meanwhile");
+    std::fs::write(local.join("keep.txt"), b"keep").unwrap();
+    let l = local.clone();
+    let (map, id, seen) = hooked_mirror(MODERN, mirror_spec(&local, &remote), move |event, path| match (event, path) {
+        ("state:watching", _) => {
+            // Not readable while the watcher meets it: it cannot watch inside.
+            let dir = l.join("new");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(dir.join("first.txt"), b"first").unwrap();
+        }
+        ("upload", Some("new/first.txt")) if !l.join("new/second.txt").exists() => {
+            std::fs::write(l.join("new/second.txt"), b"second").unwrap();
+        }
+        _ => {}
+    })
+    .await;
+    let arrived = remote_becomes(&sftp, &format!("{remote}/new/second.txt"), Some(b"second"), WATCHER_WAIT).await;
+    assert!(arrived, "{:?}", seen.lock().unwrap().logs);
+    assert_eq!(mirrored(&sftp, &remote).await, vec!["keep.txt", "new/first.txt", "new/second.txt"]);
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// BACKLOG 31: deletions made during the first sync meet the same guard, and
+/// are counted with the watcher's: 30 and 30 more are held together. A folder
+/// emptied meanwhile is held too; one removed, or swapped for a link to another
+/// one, ends the mirror, and the server keeps everything and gets nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_deletions_during_the_first_sync_meet_the_guard() {
+    let (_handle, sftp) = sftp_session().await;
+    for case in ["half and half", "emptied", "removed", "swapped"] {
+        let remote = fresh_dir(&sftp, "mirror-first-deletions").await;
+        let local = local_dir("first-deletions");
+        let files: usize = if case == "half and half" { 60 } else { 5 };
+        for i in 0..files {
+            std::fs::write(local.join(format!("f{i:02}.txt")), format!("{i}")).unwrap();
+        }
+        std::fs::write(local.join("keep.txt"), b"keep").unwrap();
+        let l = local.clone();
+        let remove = move |range: std::ops::Range<usize>| {
+            for i in range {
+                std::fs::remove_file(l.join(format!("f{i:02}.txt"))).unwrap();
+            }
+        };
+        let (aside, private) = (local.with_extension("aside"), local_dir("first-deletions-private"));
+        std::fs::write(private.join("key"), b"a secret").unwrap();
+        let (l, a, p) = (local.clone(), aside.clone(), private.clone());
+        // After the last upload: nothing is left to fail on.
+        let left = std::sync::atomic::AtomicUsize::new(files + 1);
+        let (map, id, seen) = hooked_mirror(MODERN, mirror_spec(&local, &remote), move |event, _| {
+            let last_upload = event == "upload" && left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1;
+            match (case, event) {
+                ("half and half", "upload") if last_upload => remove(0..30),
+                ("half and half", "compared") => remove(30..60),
+                ("emptied", "upload") if last_upload => {
+                    remove(0..5);
+                    std::fs::remove_file(l.join("keep.txt")).unwrap();
+                }
+                ("removed", "upload") if last_upload => std::fs::remove_dir_all(&l).unwrap(),
+                ("swapped", "upload") if last_upload => {
+                    std::fs::rename(&l, &a).unwrap();
+                    std::os::unix::fs::symlink(&p, &l).unwrap();
+                }
+                _ => {}
+            }
+        })
+        .await;
+        let state = || seen.lock().unwrap().last.as_ref().map(|s| (s.state.clone(), s.held_deletes)).unwrap();
+        let expected = match case {
+            "half and half" => ("paused".to_string(), 60),
+            "emptied" => ("paused".to_string(), 6),
+            _ => ("error".to_string(), 0),
+        };
+        assert!(within(WATCHER_WAIT, || state() == expected).await, "{case}: {:?} {:?}", state(), seen.lock().unwrap().logs);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let there = mirrored(&sftp, &remote).await;
+        assert!(there.len() == files + 1 && !there.contains(&"key".to_string()), "{case}: nothing is deleted on the server, or sent: {there:?}");
+        if state().0 == "paused" {
+            crate::mirror::stop(&map, &id).await.unwrap();
+            assert!(logged(&seen, "held-discarded").is_some(), "{case}");
+        }
+        if case == "swapped" {
+            std::fs::remove_file(&local).unwrap();
+        }
+        for dir in [&local, &aside, &private] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// F-009 for the uploads that follow the first sync: Stop returns on a dead
+/// link, what was under way cleans up after itself, and a deletion found with
+/// them is said not to have been applied.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_stop_returns_while_it_catches_up_on_a_frozen_link() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-frozen-catch-up").await;
+    let local = local_dir("frozen-catch-up");
+    std::fs::write(local.join("first.txt"), b"first").unwrap();
+    std::fs::write(local.join("gone.txt"), b"gone").unwrap();
+    put(&sftp, &format!("{remote}/gone.txt"), b"gone").await;
+    let link = freezable_link_to(MODERN).await;
+    let (l, frozen) = (local.clone(), Arc::clone(&link.frozen));
+    let (map, id, seen) = hooked_mirror(link.port, mirror_spec(&local, &remote), move |event, _| match event {
+        "scan-done" => {
+            std::fs::remove_file(l.join("gone.txt")).unwrap();
+            for i in 0..3 {
+                std::fs::write(l.join(format!("queued{i}.txt")), b"queued").unwrap();
+            }
+        }
+        "compared" => frozen.store(true, std::sync::atomic::Ordering::SeqCst),
+        _ => {}
+    })
+    .await;
+    let busy = || seen.lock().unwrap().last.as_ref().is_some_and(|s| s.queue_depth == 3);
+    assert!(within(WATCHER_WAIT, busy).await, "its uploads are queued: {:?}", seen.lock().unwrap().logs);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(90), crate::mirror::stop(&map, &id)).await.expect("stop returns").unwrap();
+    assert!(started.elapsed() < Duration::from_secs(6), "stop took {:?}", started.elapsed());
+    let (_, discarded) = logged(&seen, "held-discarded").expect("a line about the deletion");
+    assert!(discarded.starts_with("1 local deletion"), "{discarded}");
+
+    link.frozen.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let names = listing(&sftp, &remote).await;
+    assert!(names.contains(&"gone.txt".to_string()), "{names:?}");
+    assert!(!names.iter().any(|n| n.contains(".solanum-part") || n.contains(".solanum-old")), "{names:?}");
+    assert!(names.iter().filter(|n| n.starts_with("queued")).count() <= 1, "the queued ones never start: {names:?}");
+    let _ = std::fs::remove_dir_all(&local);
+}
+
 /// N-022: with soft delete off, a folder deleted locally goes on the server
 /// too. OpenSSH answers `remove` on a folder with a bare "Failure".
 #[tokio::test(flavor = "multi_thread")]
@@ -2509,6 +3313,30 @@ async fn live_mirror_hard_delete_removes_a_folder() {
     }
     assert!(removed, "the folder is removed on the server: {:?}", seen.lock().unwrap().logs);
     assert_eq!(listing(&sftp, &remote).await, vec!["keep.txt"], "and nothing goes to a trash");
+    crate::mirror::stop(&map, &id).await.unwrap();
+    let _ = std::fs::remove_dir_all(&local);
+}
+
+/// A name the server has a file of its own by, used here for a moment: nothing of
+/// the mirror's was deleted, and the server keeps its file.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Docker sshd fixtures"]
+async fn live_mirror_a_name_used_here_for_a_moment_deletes_nothing() {
+    let (_handle, sftp) = sftp_session().await;
+    let remote = fresh_dir(&sftp, "mirror-moment").await;
+    let local = local_dir("moment");
+    std::fs::write(local.join("mine.txt"), b"mine").unwrap();
+    // Stays: from an empty folder nothing would be deleted at all.
+    std::fs::write(local.join("other.txt"), b"other").unwrap();
+    let (map, id, seen) = running_mirror(mirror_spec(&local, &remote)).await;
+    put(&sftp, &format!("{remote}/a-theirs.txt"), b"the only copy").await;
+    std::fs::write(local.join("a-theirs.txt"), b"").unwrap();
+    std::fs::remove_file(local.join("a-theirs.txt")).unwrap();
+    std::fs::remove_file(local.join("mine.txt")).unwrap();
+    // Both are judged at once, the other one first.
+    assert!(within(WATCHER_WAIT, || logged(&seen, "soft-delete").is_some()).await, "{:?}", seen.lock().unwrap().logs);
+    assert_eq!(logged_paths(&seen, "soft-delete"), ["mine.txt"]);
+    assert_eq!(sftp.read(format!("{remote}/a-theirs.txt")).await.unwrap(), b"the only copy");
     crate::mirror::stop(&map, &id).await.unwrap();
     let _ = std::fs::remove_dir_all(&local);
 }

@@ -172,7 +172,7 @@ pub async fn list_local_shells() -> Result<Vec<LocalShellInfo>, String> {
 /// be an existing folder; the resolved path is used.
 #[cfg(not(target_os = "android"))]
 fn checked_cwd(dir: &str) -> Result<PathBuf, String> {
-    let resolved = crate::local_path::guard_local_path(dir, crate::local_path::LocalAccess::Read)
+    let resolved = crate::local_path::guard_local_path(dir)
         .map_err(|e| format!("[LOCAL_SHELL] BAD_CWD: {}", e))?;
     if !resolved.is_dir() {
         return Err(format!("[LOCAL_SHELL] BAD_CWD: {} is not a folder", open_guard::visible_text(dir)));

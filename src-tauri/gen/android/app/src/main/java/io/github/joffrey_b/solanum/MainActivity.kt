@@ -4,6 +4,7 @@ import android.Manifest
 import android.graphics.Color
 import android.os.Bundle
 import android.view.View
+import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
@@ -109,7 +110,18 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  // The keep-alive service runs while the window has SSH sessions open
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    RemoteDesktop.onWebViewCreate(webView)
+  }
+
+  // Every touch and key: a remote desktop in use keeps the screen on.
+  override fun onUserInteraction() {
+    super.onUserInteraction()
+    RemoteDesktop.onUse()
+  }
+
+  // The keep-alive service runs while the window has sessions open
   // (KeepAlive). A start Android refused in the background, or a service it
   // ended, is retried here.
   override fun onStart() {
@@ -125,6 +137,7 @@ class MainActivity : TauriActivity() {
   override fun onDestroy() {
     if (!isChangingConfigurations) {
       KeepAlive.onActivityGone(this)
+      RemoteDesktop.onActivityGone()
     }
     super.onDestroy()
   }

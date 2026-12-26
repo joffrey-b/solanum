@@ -18,6 +18,8 @@ export interface FileEntry {
 }
 
 export interface ListResult {
+  /** Where the folder really is: of a local path that led through a link, the
+   * folder it leads to. */
   currentPath: string;
   entries: FileEntry[];
   /** Why only part of the folder came (a server listing past Rust's limits:

@@ -32,6 +32,7 @@ test("a message that would make the window read past its end is refused", () => 
   assert.equal(parseRdpMessage(message(Kind.Rects, 1, [...u16s(0, 0, 0, 5)])).kind, "unknown", "empty rectangle");
   assert.equal(parseRdpMessage(message(Kind.Pointer, 0, [...u16s(2, 2, 0, 0), 1, 2, 3, 4])).kind, "unknown");
   assert.equal(parseRdpMessage(message(Kind.Desktop, 0, [1])).kind, "unknown");
+  assert.equal(parseRdpMessage(message(Kind.Keyboard, 1, [0, 0])).kind, "unknown");
   assert.equal(parseRdpMessage(new Uint8Array([1, 0, 0]).buffer).kind, "unknown");
   assert.equal(parseRdpMessage(message(42, 0, [])).kind, "unknown");
 });
@@ -88,4 +89,9 @@ test("the desktop is scaled down to fit, never up, and clicks land on it", () =>
   assert.deepEqual(fitDesktop(800, 600, 1920, 1080), { width: 800, height: 600, scale: 1 });
   assert.deepEqual(toDesktop(480, 270, 960, 540, 1920, 1080), { x: 960, y: 540 });
   assert.deepEqual(toDesktop(-5, 9999, 960, 540, 1920, 1080), { x: 0, y: 1079 });
+});
+
+test("how the server takes typing: characters or keys only, and the layout it was told", () => {
+  assert.deepEqual(parseRdpMessage(message(Kind.Keyboard, 1, [0x0c, 0x04, 0, 0])), { kind: "keyboard", unicode: true, layout: 0x040c });
+  assert.deepEqual(parseRdpMessage(message(Kind.Keyboard, 0, [0, 0, 0, 0])), { kind: "keyboard", unicode: false, layout: 0 });
 });

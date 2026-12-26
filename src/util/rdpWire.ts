@@ -18,6 +18,7 @@ export const Kind = {
   Audio: 10,
   Notice: 11,
   FilesOffer: 12,
+  Keyboard: 13,
 } as const;
 
 /** How a session ended (rdp::EndKind). */
@@ -60,6 +61,9 @@ export type RdpMessage =
   | { kind: "audio"; channels: number; rate: number; offset: number; frames: number }
   | { kind: "notice"; level: LogLevel; text: string }
   | { kind: "filesOffer"; count: number; total: number; offer: number }
+  /** Whether the server takes characters, beside keys, and the layout it was
+   * told (0: its own). Before the desktop. */
+  | { kind: "keyboard"; unicode: boolean; layout: number }
   | { kind: "unknown" };
 
 /** Tauri's postMessage fallback hands raw bytes over as a list of numbers. */
@@ -171,6 +175,9 @@ export function parseRdpMessage(buf: ArrayBuffer): RdpMessage {
         offer: dv.getUint32(HEADER_LEN + 12, true),
       };
     }
+    case Kind.Keyboard:
+      if (buf.byteLength < HEADER_LEN + 4) return { kind: "unknown" };
+      return { kind: "keyboard", unicode: count === 1, layout: dv.getUint32(HEADER_LEN, true) };
     case Kind.Audio: {
       // 16-bit samples, interleaved: whole frames only, a sane rate.
       if (buf.byteLength < HEADER_LEN + 6) return { kind: "unknown" };

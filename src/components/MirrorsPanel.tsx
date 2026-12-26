@@ -68,6 +68,11 @@ interface DryRunReport {
   // and how many in all.
   problems: { path: string; reason: string }[];
   problem_count: number;
+  // What the start gives back: Rust keeps the preview itself, and replaces
+  // only the files it lists, as they were.
+  preview_id: string;
+  // Where the local folder really is, if that is not the path given (a link).
+  really: string | null;
 }
 
 interface MirrorsPanelProps {
@@ -279,7 +284,7 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
     if (!pending || working) return;
     setWorking(true); setError(null);
     try {
-      await invoke("start_mirror", { sessionId, spec: pending.spec });
+      await invoke("start_mirror", { sessionId, previewId: pending.report.preview_id });
       // Persist into the saved-node row (serverId > 0 means this isn't a
       // quick-connect; backend coalesces by local|remote so re-saving an
       // existing pair just updates its excludes/conflict mode in place).
@@ -307,6 +312,8 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
       setDraft({ local: "", remote: "", soft_delete: true, excludes: [], conflict_resolution: "local" });
       setExcludesText("");
     } catch (e: any) {
+      // A preview is good for one start: close it, so that Start looks again.
+      setPending(null);
       setError(String(e));
     } finally {
       setWorking(false);
@@ -453,11 +460,8 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
 
       {/* Dry-run confirmation */}
       {pending && (() => {
-        // Count download-modified actions — those are the risky ones. A
-        // "download-new" only writes a fresh path locally so it can't clobber
-        // existing work; "download-modified" overwrites a local file whose
-        // content the user might be in the middle of editing. We use this
-        // count to decide whether to escalate the warning copy.
+        // A "download-new" only writes a fresh path here; a
+        // "download-modified" overwrites a local file.
         const downloadModified = pending.report.download_modified;
         const conflictMode = pending.spec.conflict_resolution || "local";
         return (
@@ -469,35 +473,22 @@ const MirrorsPanel = ({ sessionId, serverId = 0, configuredMirrors, disabled = f
               <div className="text-zinc-500 text-[10.5px] font-mono truncate">
                 {pending.spec.local} → {pending.spec.remote}
               </div>
+              {pending.report.really && (
+                <div className="text-amber-200 text-[10.5px] break-words">
+                  The local folder really is <span className="font-mono">{visibleName(pending.report.really)}</span>: that is where files are read and written.
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Overwrite-risk advisory. Always shown when there's any work to
-              do, escalated to amber when the plan includes download-modified
-              entries — those overwrite a local file the user might still be
-              editing, and the engine has no re-compare guard between scan and
-              transfer. The user explicitly opted for a warning-only approach
-              over re-engineering the reconciliation flow, so this is the
-              single point of consent for the data-loss window. */}
-          {pending.report.entry_count > 0 && (
-            <div className={`flex items-start gap-2 text-[10.5px] px-2.5 py-1.5 rounded border ${
-              downloadModified > 0
-                ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
-                : "bg-sky-500/5 border-sky-500/20 text-sky-200"
-            }`}>
+          {/* The one thing a first sync does to local files: said before it
+              is confirmed. A file saved here since this preview is not
+              replaced (Rust looks at it again right before). */}
+          {downloadModified > 0 && (
+            <div className="flex items-start gap-2 text-[10.5px] px-2.5 py-1.5 rounded border bg-amber-500/10 border-amber-500/30 text-amber-200">
               <AlertTriangle size={12} className="mt-0.5 shrink-0" />
               <div className="min-w-0 leading-relaxed">
-                <span className="font-bold uppercase tracking-wider mr-1">Heads up</span>
-                {downloadModified > 0 ? (
-                  <>
-                    {downloadModified} file{downloadModified === 1 ? "" : "s"} marked <span className="font-mono">↓ mod</span> will be <b>overwritten locally</b> with the remote copy.
-                    {" "}If you edit any of these during the sync, your changes can be lost silently — there's no re-compare between scan and transfer. Save / close editors first, or change conflict mode (currently <span className="font-mono">{conflictMode}</span>).
-                  </>
-                ) : (
-                  <>
-                    Initial sync is one decision per file based on this scan. If you edit a file locally <b>before the transfer phase finishes</b>, the change may be silently overwritten by the remote copy. Best to pause edits until the live watcher kicks in.
-                  </>
-                )}
+                {downloadModified} file{downloadModified === 1 ? "" : "s"} marked <span className="font-mono">↓ mod</span> will be <b>overwritten locally</b> with the remote copy (conflict mode: <span className="font-mono">{conflictMode}</span>). One you save from now on is not.
               </div>
             </div>
           )}

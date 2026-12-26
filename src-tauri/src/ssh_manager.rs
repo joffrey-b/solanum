@@ -266,6 +266,8 @@ pub struct SshState {
     /// What each connection key's server allows beside its terminal. A std
     /// mutex: never held across an await.
     pub(crate) channel_gates: crate::ChannelGateMap,
+    /// The last mirror preview, for the start that confirms it.
+    pub(crate) mirror_previews: crate::mirror::Previews,
     /// Bumped when a profile teardown starts and again when it ends (F-013).
     pub(crate) profile_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// The open profile's RDP sessions (`rdp.rs`): stopped by their tab and
@@ -323,6 +325,7 @@ impl SshState {
             docker_streams: crate::docker::DockerStreams::new(),
             session_targets: Arc::new(std::sync::Mutex::new(HashMap::new())),
             channel_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            mirror_previews: Default::default(),
             profile_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             rdp_sessions: Arc::new(crate::rdp::RdpSessions::new()),
             teardown_turn: Mutex::new(()),

@@ -6182,7 +6182,7 @@ dependencies = [
 
 [[package]]
 name = "solanum"
-version = "1.1.4"
+version = "1.2.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -6194,6 +6194,7 @@ dependencies = [
  "filetime",
  "gtk",
  "hex",
+ "icu_normalizer",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
  "ironrdp-connector",
@@ -6209,6 +6210,7 @@ dependencies = [
  "ironrdp-session",
  "ironrdp-svc",
  "ironrdp-tokio",
+ "nix 0.31.3",
  "notify",
  "notify-debouncer-mini",
  "open",
@@ -6239,6 +6241,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-socks",
+ "windows 0.62.2",
  "x509-cert",
  "zeroize",
  "zstd",

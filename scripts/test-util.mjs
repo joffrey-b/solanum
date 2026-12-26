@@ -3,7 +3,8 @@
 // the dialog queue, listener cleanup, the Docker live-log run, per-profile
 // storage keys, what a terminal-only session shows, the update check's
 // once-per-launch rule, the file browser's sizes and which rows of a long
-// listing it renders, and the serial settings.
+// listing it renders, the serial settings, and what a drag from one pane to the
+// other asks of Rust (src/fs/transfer.ts).
 // The modules are TypeScript: esbuild (installed with Vite) bundles each one
 // for Node, next to the tests in tests/util, and `node --test` runs them.
 // Then the tests in tests/scripts: the repository's own scripts, and the
@@ -18,7 +19,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const MODULES = ["secretPrompt", "terminalInput", "highlight", "dialogQueue", "tauriEvents", "liveStream", "profileStorage", "terminalOnly", "updateCheck", "formatSize", "serialSettings", "rdpSettings", "rdpKeys", "rdpWire", "rdpReconnect", "fullscreen", "listWindow"];
+const MODULES = ["secretPrompt", "terminalInput", "highlight", "dialogQueue", "tauriEvents", "liveStream", "profileStorage", "terminalOnly", "updateCheck", "formatSize", "serialSettings", "rdpSettings", "rdpKeys", "rdpWire", "rdpReconnect", "rdpPhone", "rdpViewport", "rdpGestures", "rdpText", "rdpModifiers", "rdpScreen", "fullscreen", "listWindow"];
+const OTHERS = { transfer: "fs" };
 const TESTS = join(ROOT, "tests", "util");
 const SCRIPT_TESTS = join(ROOT, "tests", "scripts");
 const HOOK_TESTS = join(ROOT, ".claude", "hooks");
@@ -26,9 +28,9 @@ const HOOK_TESTS = join(ROOT, ".claude", "hooks");
 const out = mkdtempSync(join(tmpdir(), "solanum-test-util-"));
 let status = 1;
 try {
-  for (const name of MODULES) {
+  for (const name of [...MODULES, ...Object.keys(OTHERS)]) {
     await build({
-      entryPoints: [join(ROOT, "src", "util", `${name}.ts`)],
+      entryPoints: [join(ROOT, "src", OTHERS[name] ?? "util", `${name}.ts`)],
       bundle: true,
       format: "esm",
       platform: "node",

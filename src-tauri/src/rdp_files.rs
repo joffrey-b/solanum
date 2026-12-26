@@ -18,16 +18,20 @@
 //!   private folder of the session (at most `AUTO_FETCH_BYTES`), then put in
 //!   the clipboard as files; a larger copy is offered with "Save to…" instead.
 //!   Every name the server gives goes through `local_path` as a download's
-//!   does, each folder is made one at a time refusing anything that is not a
-//!   plain folder, and every file is created new (`create_new`: never over
-//!   another one, never through a link), its size held to what the server
-//!   declared. A file listed without a size is left out (Windows always gives
+//!   does, and in a folder the user chose so does where it lands (`may_land`: no
+//!   start-up files, no `~/.ssh`); the folder is held open, each one in it is
+//!   made one at a time refusing anything that is not a plain folder, and every
+//!   file is made new (never over another one, never through a link:
+//!   `inside.rs`), its size held to what the server declared. A file listed without a size is left out (Windows always gives
 //!   one): nothing else would bound it.
 
-use std::fs::{self, File, Metadata};
+use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::file_id::{self, FileId};
+use crate::inside::{self, Folder, Kind};
 use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 
 /// The most entries (files and folders) offered or fetched at once.
@@ -42,8 +46,8 @@ pub(crate) const CHUNK: u32 = 1 << 20;
 pub(crate) const MAX_SERVED: u32 = 8 << 20;
 
 /// A Windows FILETIME (100 ns since 1601) from a file's modification time.
-fn filetime(meta: &Metadata) -> Option<u64> {
-    let since = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+fn filetime(modified: std::time::SystemTime) -> Option<u64> {
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     (since.as_secs().checked_add(11_644_473_600)?).checked_mul(10_000_000)?.checked_add(u64::from(since.subsec_nanos() / 100))
 }
 
@@ -52,7 +56,9 @@ fn filetime(meta: &Metadata) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 struct OfferedEntry {
-    path: PathBuf,
+    /// Its folder's real path, and its name there.
+    folder: std::sync::Arc<PathBuf>,
+    name: std::ffi::OsString,
     /// The file's identity when it was copied; `None` for a folder.
     id: Option<FileId>,
     descriptor: FileDescriptor,
@@ -67,66 +73,57 @@ pub(crate) struct Offered {
 }
 
 impl Offered {
-    /// Walks what was copied (folders' content too, never through a link).
+    /// Walks what was copied (folders' content too, never through a link). The way
+    /// to it may be one of the user's links: it is followed here, once.
     pub(crate) fn from_paths(paths: &[PathBuf]) -> Offered {
         let mut offered = Offered::default();
         for path in paths {
-            offered.add(path, None);
+            let top = path.parent().and_then(|dir| inside::reach(&inside::real_path(dir).ok()?).ok()).zip(path.file_name());
+            match top {
+                Some((folder, name)) => offered.add(&folder, &std::sync::Arc::new(folder.path().to_path_buf()), name, None),
+                None => offered.skipped += 1,
+            }
         }
         offered
     }
 
-    fn add(&mut self, path: &Path, folder: Option<&str>) {
-        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+    /// `at`: the path of `folder`. As deep as a name for the server can be long.
+    fn add(&mut self, folder: &Folder, at: &std::sync::Arc<PathBuf>, name: &OsStr, above: Option<&str>) {
+        let shown = name.to_string_lossy().into_owned();
+        let wire = match above {
+            Some(above) => format!("{above}\\{shown}"),
+            None => shown.clone(),
+        };
+        let there = folder.look(name).ok().filter(|there| matches!(there.kind, Kind::File | Kind::Folder));
+        let fits = self.entries.len() < MAX_ENTRIES && wire.encode_utf16().count() <= MAX_WIRE_NAME && !shown.contains('\\');
+        // Without an identity it could not be told from another file later.
+        let Some(there) = there.filter(|there| fits && (there.kind == Kind::Folder || there.id.is_some())) else {
             self.skipped += 1;
             return;
         };
-        let wire = match folder {
-            Some(f) => format!("{f}\\{name}"),
-            None => name.clone(),
-        };
-        let meta = match fs::symlink_metadata(path) {
-            Ok(m) if !m.file_type().is_symlink() && (m.is_file() || m.is_dir()) => m,
-            _ => {
-                self.skipped += 1;
-                return;
-            }
-        };
-        if self.entries.len() >= MAX_ENTRIES || wire.encode_utf16().count() > MAX_WIRE_NAME || name.contains('\\') {
-            self.skipped += 1;
-            return;
+        let mut descriptor = FileDescriptor::new(shown);
+        if let Some(above) = above {
+            descriptor = descriptor.with_relative_path(above);
         }
-        let mut descriptor = FileDescriptor::new(name);
-        if let Some(f) = folder {
-            descriptor = descriptor.with_relative_path(f);
+        if let Some(time) = there.modified.and_then(filetime) {
+            descriptor = descriptor.with_last_write_time(time);
         }
-        if let Some(t) = filetime(&meta) {
-            descriptor = descriptor.with_last_write_time(t);
-        }
-        let is_dir = meta.is_dir();
-        let id = if is_dir {
-            None
-        } else {
-            match file_id_at(path, &meta) {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    self.skipped += 1;
-                    return;
-                }
-            }
-        };
+        let is_dir = there.kind == Kind::Folder;
         descriptor = if is_dir {
             descriptor.with_attributes(ClipboardFileAttributes::DIRECTORY).with_file_size(0)
         } else {
-            descriptor.with_attributes(ClipboardFileAttributes::empty()).with_file_size(meta.len())
+            descriptor.with_attributes(ClipboardFileAttributes::empty()).with_file_size(there.len)
         };
-        self.entries.push(OfferedEntry { path: path.to_path_buf(), id, descriptor });
+        let id = there.id.filter(|_| !is_dir);
+        self.entries.push(OfferedEntry { folder: at.clone(), name: name.to_owned(), id, descriptor });
         if is_dir {
-            let Ok(children) = fs::read_dir(path) else { return };
-            let mut children: Vec<PathBuf> = children.filter_map(|c| c.ok().map(|c| c.path())).collect();
-            children.sort();
-            for child in children {
-                self.add(&child, Some(&wire));
+            let Ok(inner) = folder.enter(name) else { return };
+            let Ok(names) = inner.names() else { return };
+            let mut names: Vec<_> = names.flatten().collect();
+            names.sort();
+            let at = std::sync::Arc::new(inner.path().to_path_buf());
+            for name in names {
+                self.add(&inner, &at, &name, Some(&wire));
             }
         }
     }
@@ -151,7 +148,7 @@ impl Offered {
         let Some(entry) = usize::try_from(req.index).ok().and_then(|i| self.entries.get(i)) else { return refuse() };
         // A folder has no content.
         let Some(copied) = entry.id else { return refuse() };
-        let Ok(mut file) = open_same_file(&entry.path, copied) else { return refuse() };
+        let Ok(mut file) = open_same_file(&entry.folder, &entry.name, copied) else { return refuse() };
         if req.flags.contains(FileContentsFlags::SIZE) {
             return match file.metadata() {
                 Ok(m) => FileContentsResponse::new_size_response(req.stream_id, m.len()),
@@ -170,131 +167,15 @@ impl Offered {
     }
 }
 
-/// Opens `path` for reading only if it is still the file copied (`copied`, its
-/// identity then): a link, or another file put under that name since, is
-/// refused. A path that is not a plain file is never opened (a link, a pipe,
-/// a device).
-fn open_same_file(path: &Path, copied: FileId) -> std::io::Result<File> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a plain file"));
-    }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() || file_id(&file)? != copied {
+/// Opens the file `name` in `folder` only if it is still the file copied (`copied`,
+/// its identity then): a link, there or on the way, or another file put under that
+/// name since, is refused, and so is what is no plain file (a pipe, a device).
+fn open_same_file(folder: &Path, name: &OsStr, copied: FileId) -> std::io::Result<File> {
+    let file = inside::reach(folder)?.open_file(name)?;
+    if file_id::of(&file)? != copied {
         return Err(std::io::Error::other("not the file copied"));
     }
     Ok(file)
-}
-
-/// What tells one file from another, whatever its name: the device and the
-/// inode on Unix; on Windows the volume and the file ID.
-#[cfg(unix)]
-type FileId = (u64, u64);
-#[cfg(windows)]
-type FileId = (u64, [u8; 16]);
-
-/// The identity of the file at `path`, a plain file (`meta`, its metadata
-/// read without following a link).
-#[cfg(unix)]
-fn file_id_at(_path: &Path, meta: &Metadata) -> std::io::Result<FileId> {
-    Ok(unix_id(meta))
-}
-
-#[cfg(unix)]
-fn file_id(file: &File) -> std::io::Result<FileId> {
-    Ok(unix_id(&file.metadata()?))
-}
-
-#[cfg(unix)]
-fn unix_id(meta: &Metadata) -> FileId {
-    use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
-}
-
-/// On Windows the identity needs a handle: the file is opened for its
-/// attributes only, never through a link (a link swapped in meanwhile gives
-/// the link's own identity, which the file opened later will not have).
-#[cfg(windows)]
-fn file_id_at(path: &Path, _meta: &Metadata) -> std::io::Result<FileId> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    let file = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    file_id(&file)
-}
-
-#[cfg(windows)]
-fn file_id(file: &File) -> std::io::Result<FileId> {
-    windows_id::of(file)
-}
-
-/// The volume and file ID of an open file: `FILE_ID_INFO` (128-bit IDs, which
-/// ReFS needs), or, where a file system does not answer that,
-/// `BY_HANDLE_FILE_INFORMATION`'s 32-bit volume serial and 64-bit index. One
-/// file asked twice may come out of different calls only if one of them
-/// failed in between; the two then differ, and the file is refused.
-#[cfg(windows)]
-mod windows_id {
-    use core::ffi::c_void;
-    use std::fs::File;
-    use std::os::windows::io::AsRawHandle;
-
-    #[repr(C)]
-    struct FileIdInfo {
-        volume_serial_number: u64,
-        file_id: [u8; 16],
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Default)]
-    struct ByHandleFileInformation {
-        attributes: u32,
-        creation: FileTime,
-        last_access: FileTime,
-        last_write: FileTime,
-        volume_serial_number: u32,
-        size_high: u32,
-        size_low: u32,
-        links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    /// `FILE_INFO_BY_HANDLE_CLASS::FileIdInfo`.
-    const FILE_ID_INFO_CLASS: i32 = 18;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileInformationByHandleEx(file: *mut c_void, class: i32, info: *mut c_void, size: u32) -> i32;
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
-    }
-
-    pub(super) fn of(file: &File) -> std::io::Result<super::FileId> {
-        let handle = file.as_raw_handle();
-        let mut info = FileIdInfo { volume_serial_number: 0, file_id: [0; 16] };
-        // SAFETY: `handle` stays open while `file` lives; `info` is a
-        // FILE_ID_INFO and the size given is its own.
-        let done = unsafe {
-            GetFileInformationByHandleEx(handle, FILE_ID_INFO_CLASS, (&mut info as *mut FileIdInfo).cast(), std::mem::size_of::<FileIdInfo>() as u32)
-        };
-        if done != 0 {
-            return Ok((info.volume_serial_number, info.file_id));
-        }
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: as above, with a BY_HANDLE_FILE_INFORMATION.
-        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut id = [0u8; 16];
-        id[..4].copy_from_slice(&info.index_low.to_le_bytes());
-        id[4..8].copy_from_slice(&info.index_high.to_le_bytes());
-        Ok((u64::from(info.volume_serial_number), id))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +184,8 @@ mod windows_id {
 
 struct Planned {
     index: usize,
-    local: PathBuf,
+    /// Its folders below the destination, and its name.
+    way: Vec<String>,
     is_dir: bool,
     /// The size the server declared (0 for a folder).
     size: u64,
@@ -316,8 +198,8 @@ pub(crate) struct Plan {
     tops: Vec<PathBuf>,
     pub total: u64,
     pub files: usize,
-    /// Left out: names this computer cannot take, files listed without a
-    /// size, past `MAX_ENTRIES`.
+    /// Left out: names this computer cannot take, or not there, files listed
+    /// without a size, past `MAX_ENTRIES`.
     pub skipped: usize,
 }
 
@@ -329,36 +211,47 @@ fn components(d: &FileDescriptor) -> Option<Vec<String>> {
 }
 
 /// Unique "name (2).ext" in `dir` when `name` is taken.
-fn free_name(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(name);
-    if fs::symlink_metadata(&first).is_err() {
+fn free_name(dir: &Folder, name: &str) -> String {
+    let free = |name: &String| dir.look(OsStr::new(name)).is_err();
+    let first = name.to_string();
+    if free(&first) {
         return first;
     }
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    (2..10_000).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| fs::symlink_metadata(p).is_err()).unwrap_or(first)
+    (2..10_000).map(|n| format!("{stem} ({n}){ext}")).find(free).unwrap_or(first)
 }
 
-/// Where a file list lands in `dest` (a folder that exists), or nothing for
-/// what this computer cannot take: a name it cannot use, or a file without a
-/// declared size (its fetch would have no end but the server's: D-003). Top-
-/// level names already in `dest` get a free name ("Save to…" into a folder of
-/// the user's).
-pub(crate) fn plan(files: &[FileDescriptor], dest: &Path) -> Plan {
+/// Where a file list lands in `dest`, or nothing for what this computer cannot
+/// take: a name it cannot use, a file without a declared size (its fetch would
+/// have no end but the server's: D-003), or what `may_land` refuses (from its
+/// folders on and its name). Top-level names already in `dest` get a free name
+/// ("Save to…" into a folder of the user's).
+pub(crate) fn plan(files: &[FileDescriptor], dest: &Folder, may_land: impl Fn(&[String]) -> bool) -> Plan {
     let mut plan = Plan { items: Vec::new(), tops: Vec::new(), total: 0, files: 0, skipped: 0 };
-    let mut renamed: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // The folders the list makes, by the server's names: at most MAX_ENTRIES
     // (every entry's path makes its folders, which count toward no size).
     let mut folders: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    let mut tops = std::collections::HashSet::new();
+    // Every entry looked at counts, taken or not: a look asks the disk.
+    let mut looked_at = 0;
     for (index, d) in files.iter().enumerate() {
         let is_dir = d.attributes.is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY));
         let sized = is_dir || d.file_size.is_some();
-        let Some(parts) = components(d).filter(|_| sized && plan.items.len() < MAX_ENTRIES) else {
+        let Some(parts) = components(d).filter(|_| sized && looked_at < MAX_ENTRIES) else {
             plan.skipped += 1;
             continue;
         };
+        looked_at += 1;
+        let top = renamed.entry(parts[0].clone()).or_insert_with(|| free_name(dest, &parts[0])).clone();
+        let way: Vec<String> = std::iter::once(top).chain(parts[1..].iter().cloned()).collect();
+        if !may_land(&way) {
+            plan.skipped += 1;
+            continue;
+        }
         let made = if is_dir { parts.len() } else { parts.len() - 1 };
         let new: Vec<Vec<String>> = (1..=made).map(|k| parts[..k].to_vec()).filter(|f| !folders.contains(f)).collect();
         if folders.len() + new.len() > MAX_ENTRIES {
@@ -366,35 +259,17 @@ pub(crate) fn plan(files: &[FileDescriptor], dest: &Path) -> Plan {
             continue;
         }
         folders.extend(new);
-        let top = renamed.entry(parts[0].clone()).or_insert_with(|| free_name(dest, &parts[0])).clone();
-        let local = parts[1..].iter().fold(top.clone(), |p, c| p.join(c));
-        if !plan.tops.contains(&top) {
-            plan.tops.push(top);
+        if tops.insert(way[0].clone()) {
+            plan.tops.push(dest.path().join(&way[0]));
         }
         let size = if is_dir { 0 } else { d.file_size.unwrap_or(0) };
         if !is_dir {
             plan.files += 1;
             plan.total = plan.total.saturating_add(size);
         }
-        plan.items.push(Planned { index, local, is_dir, size });
+        plan.items.push(Planned { index, way, is_dir, size });
     }
     plan
-}
-
-/// Makes the folders from `root` down to `dir`, one at a time, refusing
-/// anything on the way that is not a plain folder.
-fn make_folders(root: &Path, dir: &Path) -> std::io::Result<()> {
-    let rel = dir.strip_prefix(root).map_err(|_| std::io::Error::other("outside the destination"))?;
-    let mut at = root.to_path_buf();
-    for c in rel.components() {
-        at.push(c);
-        match fs::symlink_metadata(&at) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-            Ok(_) => return Err(std::io::Error::other("a name on the way is not a folder")),
-            Err(_) => fs::create_dir(&at)?,
-        }
-    }
-    Ok(())
 }
 
 /// What a fetch does next.
@@ -408,27 +283,23 @@ pub(crate) enum Step {
 
 /// A file list being fetched from the server into `dest`.
 pub(crate) struct Incoming {
-    dest: PathBuf,
+    dest: Folder,
     plan: Plan,
     data_id: Option<u32>,
     at: usize,
-    file: Option<(File, PathBuf)>,
+    /// The file being written, its folder and its name.
+    file: Option<(File, Folder, String)>,
     written: u64,
     stream_id: u32,
 }
 
 impl Incoming {
-    pub(crate) fn new(dest: PathBuf, plan: Plan, data_id: Option<u32>, first_stream: u32) -> Self {
+    pub(crate) fn new(dest: Folder, plan: Plan, data_id: Option<u32>, first_stream: u32) -> Self {
         Incoming { dest, plan, data_id, at: 0, file: None, written: 0, stream_id: first_stream }
     }
 
     pub(crate) fn plan(&self) -> &Plan {
         &self.plan
-    }
-
-    /// The folder the files land in.
-    pub(crate) fn dest(&self) -> &Path {
-        &self.dest
     }
 
     /// The first request, or the end.
@@ -456,16 +327,17 @@ impl Incoming {
     fn next(&mut self) -> Step {
         while self.at < self.plan.items.len() {
             let item = &self.plan.items[self.at];
-            let made = if item.is_dir {
-                make_folders(&self.dest, &item.local)
-            } else {
-                let parent = item.local.parent().unwrap_or(&self.dest).to_path_buf();
-                make_folders(&self.dest, &parent).and_then(|_| File::options().write(true).create_new(true).open(&item.local)).map(|f| {
-                    self.file = Some((f, item.local.clone()));
-                })
+            let made = match item.way.split_last() {
+                Some((name, folders)) if !item.is_dir => self.dest.make_all(folders).and_then(|folder| {
+                    let file = folder.create_part(OsStr::new(name), 0o666)?;
+                    self.file = Some((file, folder, name.clone()));
+                    Ok(())
+                }),
+                _ => self.dest.make_all(&item.way).map(drop),
             };
             if let Err(e) = made {
-                return self.fail(format!("{} could not be written ({e}).", crate::open_guard::visible_text(&item.local.to_string_lossy())));
+                let local = item.way.iter().fold(self.dest.path().to_path_buf(), |path, name| path.join(name));
+                return self.fail(format!("{} could not be written ({e}).", crate::open_guard::visible_text(&local.to_string_lossy())));
             }
             if item.is_dir || item.size == 0 {
                 self.file = None;
@@ -479,10 +351,22 @@ impl Incoming {
     }
 
     fn fail(&mut self, why: String) -> Step {
-        if let Some((_, path)) = self.file.take() {
-            let _ = fs::remove_file(path);
-        }
+        self.discard();
         Step::Failed(why)
+    }
+
+    /// Ends it, with everything in the folder it has for itself.
+    pub(crate) fn remove(self) -> std::io::Result<()> {
+        let dest = self.dest.path().to_path_buf();
+        drop(self);
+        std::fs::remove_dir_all(dest)
+    }
+
+    /// Removes the file being written.
+    fn discard(&mut self) {
+        if let Some((file, folder, name)) = self.file.take() {
+            let _ = folder.discard(file, OsStr::new(&name));
+        }
     }
 
     /// The server's answer to the last request.
@@ -496,7 +380,7 @@ impl Incoming {
         let item = &self.plan.items[self.at];
         let room = item.size.saturating_sub(self.written);
         let take = (data.len() as u64).min(room) as usize;
-        if let Some((file, _)) = &mut self.file {
+        if let Some((file, ..)) = &mut self.file {
             if let Err(e) = file.write_all(&data[..take]) {
                 return Some(self.fail(format!("A file copied on the server could not be written ({e}).")));
             }
@@ -519,20 +403,28 @@ impl Incoming {
 /// folder of the user's is whole files only (D-015).
 impl Drop for Incoming {
     fn drop(&mut self) {
-        if let Some((_, path)) = self.file.take() {
-            let _ = fs::remove_file(path);
-        }
+        self.discard();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("solanum-files-{tag}-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
-        dir
+        inside::real_path(&dir).unwrap()
+    }
+
+    /// A plan where every place is allowed.
+    fn planned(files: &[FileDescriptor], dest: &Path) -> Plan {
+        plan(files, &inside::reach(dest).unwrap(), |_| true)
+    }
+
+    fn fetching(dest: &Path, plan: Plan, data_id: Option<u32>, first_stream: u32) -> Incoming {
+        Incoming::new(inside::reach(dest).unwrap(), plan, data_id, first_stream)
     }
 
     fn range(stream_id: u32, index: i32, position: u64, size: u32) -> FileContentsRequest {
@@ -644,9 +536,9 @@ mod tests {
             descriptor("big.bin", Some("photos"), Some(big.len() as u64), false),
             descriptor("empty", Some("photos"), Some(0), false),
         ];
-        let plan = plan(&files, &dest);
+        let plan = planned(&files, &dest);
         assert_eq!((plan.files, plan.total, plan.skipped), (3, 5 + big.len() as u64, 0));
-        let mut incoming = Incoming::new(dest.clone(), plan, Some(9), 100);
+        let mut incoming = fetching(&dest, plan, Some(9), 100);
         let step = fetch(&mut incoming, &[b"hello", b"", &big, b""]);
         assert_eq!(step, Step::Done(vec![dest.join("report.txt"), dest.join("photos")]));
         assert_eq!(fs::read(dest.join("report.txt")).unwrap(), b"hello");
@@ -668,9 +560,9 @@ mod tests {
             descriptor("ok", Some(".."), Some(1), false),
             descriptor("notes.txt", None, Some(3), false),
         ];
-        let plan = plan(&files, &dest);
+        let plan = planned(&files, &dest);
         assert_eq!((plan.files, plan.skipped), (1, 3));
-        let mut incoming = Incoming::new(dest.clone(), plan, None, 0);
+        let mut incoming = fetching(&dest, plan, None, 0);
         assert_eq!(fetch(&mut incoming, &[b"", b"", b"", b"theirs and more"]), Step::Done(vec![dest.join("notes (2).txt")]));
         assert_eq!(fs::read(dest.join("notes.txt")).unwrap(), b"mine");
         assert_eq!(fs::read(dest.join("notes (2).txt")).unwrap(), b"the", "held to the declared size");
@@ -683,10 +575,10 @@ mod tests {
         let dest = scratch("link-in-way");
         let elsewhere = scratch("elsewhere");
         let files = vec![descriptor("dir", None, Some(0), true), descriptor("x", Some("dir"), Some(1), false)];
-        let plan = plan(&files, &dest);
+        let plan = planned(&files, &dest);
         // Made between the plan and the fetch.
         std::os::unix::fs::symlink(&elsewhere, dest.join("dir")).unwrap();
-        let mut incoming = Incoming::new(dest.clone(), plan, None, 0);
+        let mut incoming = fetching(&dest, plan, None, 0);
         assert!(matches!(fetch(&mut incoming, &[b"", b"x"]), Step::Failed(_)));
         assert!(fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written through the link");
         let _ = fs::remove_dir_all(dest);
@@ -700,7 +592,7 @@ mod tests {
         let dest = scratch("ranges");
         let size = u64::from(CHUNK) * 2 + 1000;
         let files = vec![descriptor("small", None, Some(140_000), false), descriptor("big", None, Some(size), false)];
-        let mut incoming = Incoming::new(dest.clone(), plan(&files, &dest), None, 0);
+        let mut incoming = fetching(&dest, planned(&files, &dest), None, 0);
         let mut asked = Vec::new();
         let mut step = incoming.start();
         while let Step::Ask(req) = step {
@@ -720,7 +612,7 @@ mod tests {
     fn a_file_listed_without_a_size_is_not_fetched() {
         let dest = scratch("sizeless");
         let chunk = vec![7u8; CHUNK as usize];
-        let mut incoming = Incoming::new(dest.clone(), plan(&[descriptor("f", None, None, false)], &dest), None, 0);
+        let mut incoming = fetching(&dest, planned(&[descriptor("f", None, None, false)], &dest), None, 0);
         let mut step = incoming.start();
         let mut answers = 0;
         while let Step::Ask(req) = step {
@@ -731,9 +623,9 @@ mod tests {
         assert!(!dest.join("f").exists(), "nothing written for it");
 
         let files = vec![descriptor("f", None, None, false), descriptor("g", None, Some(3), false)];
-        let plan = plan(&files, &dest);
+        let plan = planned(&files, &dest);
         assert_eq!((plan.files, plan.skipped, plan.total), (1, 1, 3));
-        let mut incoming = Incoming::new(dest.clone(), plan, None, 0);
+        let mut incoming = fetching(&dest, plan, None, 0);
         let mut step = incoming.start();
         while let Step::Ask(req) = step {
             step = incoming.on_data(req.stream_id, false, &chunk[..req.requested_size as usize]).unwrap();
@@ -749,7 +641,7 @@ mod tests {
     fn a_fetch_dropped_midway_leaves_no_partial_file() {
         let dest = scratch("dropped");
         let files = vec![descriptor("whole", None, Some(3), false), descriptor("part", None, Some(u64::from(CHUNK) * 2), false)];
-        let mut incoming = Incoming::new(dest.clone(), plan(&files, &dest), None, 0);
+        let mut incoming = fetching(&dest, planned(&files, &dest), None, 0);
         let Step::Ask(req) = incoming.start() else { panic!() };
         let Some(Step::Ask(req)) = incoming.on_data(req.stream_id, false, b"abc") else { panic!() };
         assert!(matches!(incoming.on_data(req.stream_id, false, &vec![1u8; CHUNK as usize]), Some(Step::Ask(_))));
@@ -768,21 +660,71 @@ mod tests {
         let dest = scratch("folders");
         let deep = vec!["a"; 59].join("\\");
         let files: Vec<FileDescriptor> = (0..300).map(|n| descriptor("f", Some(&format!("d{n}\\{deep}")), Some(0), false)).collect();
-        let deep_plan = plan(&files, &dest);
+        let deep_plan = planned(&files, &dest);
         assert_eq!((deep_plan.files, deep_plan.skipped), (166, 134), "60 folders an entry, 10,000 in all");
         let shallow: Vec<FileDescriptor> = (0..5000).map(|n| descriptor(&format!("f{n}"), Some("docs"), Some(1), false)).collect();
-        assert_eq!(plan(&shallow, &dest).skipped, 0, "one folder for all of them");
+        assert_eq!(planned(&shallow, &dest).skipped, 0, "one folder for all of them");
         let _ = fs::remove_dir_all(dest);
+    }
+
+    /// "Save to…" into a folder of the user's: each item meets the rules of a
+    /// download, not the folder alone. What may not be there is left out, with
+    /// what is in it, and the rest is saved.
+    #[test]
+    fn what_may_not_be_there_is_left_out() {
+        let dest = scratch("may-land");
+        let files = vec![
+            descriptor("report.txt", None, Some(1), false),
+            descriptor(".bash_aliases", None, Some(1), false),
+            descriptor("autostart", None, Some(0), true),
+            descriptor("x.desktop", Some("autostart"), Some(1), false),
+        ];
+        let may_land = |way: &[String]| way[0] != "autostart" && !way[0].starts_with('.');
+        let plan = plan(&files, &inside::reach(&dest).unwrap(), may_land);
+        assert_eq!((plan.files, plan.total, plan.skipped, &plan.tops), (1, 1, 3, &vec![dest.join("report.txt")]));
+        assert!(matches!(fetch(&mut fetching(&dest, plan, None, 0), &[b"1"]), Step::Done(_)));
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(dest);
+    }
+
+    /// A list of names that are all refused ends as soon as one of names that are taken.
+    #[test]
+    fn refused_names_count_as_much_as_others() {
+        let dest = scratch("all-refused");
+        let files: Vec<FileDescriptor> = (0..MAX_ENTRIES + 500).map(|n| descriptor(&format!("f{n}"), None, Some(1), false)).collect();
+        let asked = std::cell::Cell::new(0);
+        let plan = plan(&files, &inside::reach(&dest).unwrap(), |_| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert_eq!((asked.get(), plan.files, plan.skipped), (MAX_ENTRIES, 0, files.len()));
+        let _ = fs::remove_dir_all(dest);
+    }
+
+    /// A folder on the way to the copied file, swapped for a link since.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_since_the_copy_is_not_read_through() {
+        let dir = scratch("folder-swapped");
+        fs::create_dir_all(dir.join("docs/deep")).unwrap();
+        fs::write(dir.join("docs/deep/a.txt"), b"copied").unwrap();
+        let offered = Offered::from_paths(&[dir.join("docs")]);
+        assert_eq!(offered.serve(&range(1, 2, 0, 100)).data(), b"copied");
+        // The very file copied, by another way: only the way there is wrong.
+        fs::rename(dir.join("docs/deep"), dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.join("moved"), dir.join("docs/deep")).unwrap();
+        assert!(offered.serve(&range(2, 2, 0, 100)).is_error());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_server_that_stops_short_or_refuses_fails_cleanly() {
         let dest = scratch("short");
         let files = vec![descriptor("f", None, Some(10), false)];
-        let mut incoming = Incoming::new(dest.clone(), plan(&files, &dest), None, 0);
+        let mut incoming = fetching(&dest, planned(&files, &dest), None, 0);
         assert!(matches!(fetch(&mut incoming, &[b"abc"]), Step::Failed(_)));
         assert!(!dest.join("f").exists(), "the partial file is removed");
-        let mut incoming = Incoming::new(dest.clone(), plan(&files, &dest), None, 0);
+        let mut incoming = fetching(&dest, planned(&files, &dest), None, 0);
         let Step::Ask(req) = incoming.start() else { panic!() };
         assert_eq!(incoming.on_data(req.stream_id + 1, false, b"x"), None, "another stream's answer");
         assert!(matches!(incoming.on_data(req.stream_id, true, b""), Some(Step::Failed(_))));

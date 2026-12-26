@@ -335,7 +335,6 @@ impl Link {
     /// after `GOODBYE_BOUND` (A-018: a server holding a key exchange would
     /// keep it otherwise). The target's goes out through the hop, so the hop
     /// is told only once the target's transport has gone or its bound passed.
-    #[cfg(not(target_os = "android"))]
     pub(crate) async fn close(self) {
         let Link { session, _hop: hop, guards } = self;
         let mut guards = guards.into_iter();
@@ -1118,7 +1117,6 @@ async fn open_direct(
 /// already trusted, its saved login, no questions; its own proxy or jump host
 /// as for a session), then a `direct-tcpip` channel. The connection is
 /// returned with the stream, which lives only as long as it.
-#[cfg(not(target_os = "android"))]
 pub(crate) async fn stream_through(
     db: &Arc<std::sync::Mutex<Option<rusqlite::Connection>>>,
     hop: &NodeAuth,
@@ -1211,6 +1209,11 @@ where
                     "{} offers only legacy algorithms ({}). If you trust it, turn on \u{201c}Allow legacy algorithms\u{201d} in its settings.",
                     target,
                     names.join(", ")
+                )),
+                // The same words for a server and for a jump host, which the setting does not reach.
+                None if crate::ssh_connect::takes_only_compressed(&e) => ConnectError::NeedsUser(format!(
+                    "{} takes only compressed connections. For a direct connection, turn on \u{201c}Compress\u{201d} in its settings; Solanum cannot use it as a jump host.",
+                    target
                 )),
                 None => ConnectError::Down(format!("SSH connect: {}", e)),
             })
@@ -1913,6 +1916,29 @@ mod tests {
         stop_all(&map).await;
     }
 
+    /// Stops and says what to do, instead of trying for ever and calling it an
+    /// outage; with the setting on, it connects.
+    #[tokio::test]
+    async fn a_server_that_takes_only_compressed_connections_is_for_the_user() {
+        let script = Script { compression: Some(vec![russh::compression::ZLIB_LEGACY]), ..Script::default() };
+        let db = trusting_db();
+        let connect = |auth: NodeAuth| {
+            let (served, db) = (serve(script.clone(), vec![ed25519_key(1)]), Arc::clone(&db));
+            async move {
+                let login = prepare_login(&auth).unwrap();
+                establish(served.stream, &db, &auth, login, Duration::from_secs(5)).await
+            }
+        };
+        let mut auth = node(PASSWORD);
+        match connect(auth.clone()).await {
+            Err(ConnectError::NeedsUser(why)) => assert!(why.contains("\u{201c}Compress\u{201d}"), "{why}"),
+            Err(other) => panic!("not for the user: {other:?}"),
+            Ok(_) => panic!("connected without compression"),
+        }
+        auth.policy.compress = true;
+        connect(auth).await.unwrap().close().await;
+    }
+
     /// F-017: the login is read again for each connect, so a password fixed
     /// in the vault is used without restarting the monitor.
     #[tokio::test]
@@ -2004,7 +2030,6 @@ mod tests {
 
     /// A link through a jump host says goodbye through it before the hop is
     /// told: the target's server sees a disconnect, not its connection cut.
-    #[cfg(not(target_os = "android"))]
     #[tokio::test]
     async fn closing_a_link_through_a_jump_host_says_goodbye_before_the_hop_goes() {
         let db = trusting_db();

@@ -1,17 +1,18 @@
 //! Android: the Kotlin side of the app, reached through a plugin of its own
 //! (`gen/android/app/src/main/java/io/github/joffrey_b/solanum/`).
 //! `KeepAlivePlugin` runs the foreground service that keeps the process, and
-//! so every SSH session in it, alive while Solanum is in the background and
-//! the window has a session open (F-004, F-032, F-033), holds the
-//! screen-privacy setting (`FLAG_SECURE`), and shows the system's file screens
-//! for importing and exporting a profile.
+//! so every session in it, alive while Solanum is in the background and the
+//! window has a session open (F-004, F-032, F-033), holds the screen-privacy
+//! setting (`FLAG_SECURE`), gives a remote desktop the screen, reads the
+//! clipboard's text, and shows the system's file screens for importing and
+//! exporting a profile.
 //!
 //! The plugin has no Rust commands, so it adds nothing to what the webview may
 //! call; the Kotlin commands are reached only from here. Its state (a
 //! `PluginHandle`, which owns an `AppHandle`) exists only on Android and never
 //! in `SshState`.
 
-/// The number of SSH session tabs the window has open. On Android the
+/// The number of session tabs (SSH, RDP) the window has open. On Android the
 /// keep-alive service runs while it is above 0; elsewhere nothing happens.
 #[tauri::command]
 pub async fn android_keep_alive(app: tauri::AppHandle, sessions: u32) -> Result<(), String> {
@@ -84,6 +85,53 @@ pub async fn android_set_screen_privacy(app: tauri::AppHandle, on: bool) -> Resu
         let _ = (app, on);
         Err(ANDROID_ONLY.into())
     }
+}
+
+/// The window's sides, in the screen's own pixels and less the camera cutout.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+pub struct ScreenSize {
+    width: u32,
+    height: u32,
+}
+
+/// Whether a remote desktop is on the screen (`shown`: Android then keeps the
+/// screen on while it is used, and offers no autofill), and whether it has the
+/// whole of it (`fullscreen`: Android's own bars are hidden). `used`: someone
+/// typed in it, which keeps the screen on for longer; a touch or a real key
+/// Android sees itself. Answers with what a desktop that fills the screen has,
+/// for its size.
+#[tauri::command]
+pub async fn android_remote_desktop(app: tauri::AppHandle, shown: bool, fullscreen: bool, used: bool) -> Result<ScreenSize, String> {
+    #[cfg(target_os = "android")]
+    {
+        kotlin::call(&app, "setRemoteDesktop", serde_json::json!({ "shown": shown, "fullscreen": fullscreen, "used": used })).await
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, shown, fullscreen, used);
+        Err(ANDROID_ONLY.into())
+    }
+}
+
+/// The profile closed: its desktops no longer have the screen. Not waited for:
+/// a lock never waits on Android's side.
+#[cfg(target_os = "android")]
+pub(crate) fn release_screen(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = android_remote_desktop(app, false, false, false).await;
+    });
+}
+
+/// The clipboard's text, "" when it holds none; `None` when Android did not
+/// let Solanum look (its window is not the one in use), which is not "empty".
+#[cfg(target_os = "android")]
+pub(crate) async fn clipboard_text(app: &tauri::AppHandle) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        text: Option<String>,
+    }
+    kotlin::call::<Answer>(app, "readClipboardText", serde_json::json!({})).await.map(|a| a.text)
 }
 
 #[cfg(target_os = "android")]

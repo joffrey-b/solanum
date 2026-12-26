@@ -17,12 +17,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import java.lang.ref.WeakReference
 
-// What keeps Solanum's process alive while SSH sessions are open (F-004,
-// F-032, F-033). All SSH state lives in the Rust backend in this process, and
+// What keeps Solanum's process alive while sessions (SSH, RDP) are open
+// (F-004, F-032, F-033). All their state lives in the Rust backend in this process, and
 // a foreground service with a visible notification is how Android is told
 // not to kill it while the user is in another app.
 //
-// The window says how many SSH session tabs it has (Rust command
+// The window says how many session tabs it has (Rust command
 // `android_keep_alive` -> KeepAlivePlugin.setSessions). The service runs while
 // that number is above 0, and stops at 0, when the Activity is destroyed
 // (other than for a configuration change), or when Solanum is swiped away from
@@ -153,9 +153,9 @@ object KeepAlive {
 
     fun notification(context: Context): Notification {
         val text = when (sessions) {
-            0 -> "Keeping your SSH sessions open"
-            1 -> "Keeping 1 SSH session open"
-            else -> "Keeping $sessions SSH sessions open"
+            0 -> "Keeping your sessions open"
+            1 -> "Keeping 1 session open"
+            else -> "Keeping $sessions sessions open"
         }
         return NotificationCompat.Builder(context, ensureChannel(context))
             .setContentTitle("Solanum")
@@ -198,7 +198,7 @@ object KeepAlive {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(CHANNEL_ID, "Background sessions", NotificationManager.IMPORTANCE_LOW)
-                channel.description = "Shown while Solanum keeps SSH sessions open in the background."
+                channel.description = "Shown while Solanum keeps sessions open in the background."
                 channel.setShowBadge(false)
                 nm.createNotificationChannel(channel)
             }
@@ -221,7 +221,7 @@ object KeepAlive {
         question = AlertDialog.Builder(activity)
             .setTitle("Notifications")
             .setMessage(
-                "While SSH sessions are open, Solanum keeps running in the background, " +
+                "While sessions are open, Solanum keeps running in the background, " +
                     "and Android shows a notification saying so. Allow notifications to see it.",
             )
             .setPositiveButton("Continue") { _, _ -> activity.askNotificationPermission() }

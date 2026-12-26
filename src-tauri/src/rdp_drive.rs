@@ -1,5 +1,6 @@
-//! A shared folder (schema 10's `rdp_drive` and `rdp_drive_writable`;
-//! desktop only): a folder of this computer the server sees as a drive.
+//! A shared folder (schema 10's `rdp_drive` and `rdp_drive_writable`): a
+//! folder of this computer the server sees as a drive. Not on Android, which
+//! has only the empty channel (`no_device`).
 //!
 //! - **Which folder.** Saved per server, checked again at every connect for
 //!   this computer (`checked_root`): an existing folder, not the filesystem
@@ -72,6 +73,7 @@ fn checked_root_for(path: &str, data_dir: Option<&Path>, root_problem: impl Fn(&
         return Err(problem);
     }
     let given = Path::new(path);
+    crate::local_path::check_way(given).map_err(|why| format!("The shared folder cannot be shared. {}", crate::open_guard::visible_text(&why)))?;
     if let Some(problem) = root_problem(given) {
         return Err(format!("The shared folder {shown} cannot be shared: {}.", problem.trim_end_matches('.')));
     }
@@ -105,6 +107,7 @@ fn windows_backend_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// IronRDP's native backend for `root` and the drive it announces.
+#[cfg(not(target_os = "android"))]
 pub(crate) fn native_backend(root: &Path, writable: bool) -> Result<(Box<dyn RdpdrBackend>, Vec<(u32, String)>), String> {
     use ironrdp_rdpdr::backend::RdpdrBackendFactory as _;
     let name = drive_name(root);
@@ -127,6 +130,7 @@ pub(crate) fn native_backend(root: &Path, writable: bool) -> Result<(Box<dyn Rdp
 /// The drive channel for a session: the native backend behind `Shared`,
 /// which refuses every change unless the server may write, and says in the
 /// session's log whether the server took the folder.
+#[cfg(not(target_os = "android"))]
 pub(crate) fn channel(root: &Path, writable: bool, sink: crate::rdp::Sink) -> Result<Rdpdr, String> {
     let (backend, drives) = native_backend(root, writable)?;
     let name = drives.first().map(|(_, n)| n.clone()).unwrap_or_default();
@@ -597,6 +601,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The answer is the same for all of `/proc`: neither whether something is
+    /// there, nor whether it is a folder, nor where a link in it leads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_folder_in_proc_says_nothing_of_what_is_there() {
+        for there in ["self/cwd", "self/exe", "self/root", "self/status", "self/nothing", "0/cwd"] {
+            for proc in ["/proc", "/usr/../proc"] {
+                let path = format!("{proc}/{there}");
+                let why = checked_root(&path, None).unwrap_err();
+                assert_eq!(why, format!("The shared folder cannot be shared. Refusing to read device or kernel files: {path}"));
+            }
+        }
+    }
+
     /// D-002: a folder that holds start-up or settings folders cannot be
     /// shared, even read-only (with writing allowed the server could plant
     /// what runs at the next login): `~/.config` here, `Documents` and
@@ -616,7 +634,7 @@ mod tests {
         let documents = home.join("OneDrive").join("Documents");
         let on = |os: LocalOs| {
             let home = home.clone();
-            let protected = crate::local_path::protected_locations_for(os, Some(&home), None, None, None, Some(&documents));
+            let protected = crate::local_path::where_they_are(crate::local_path::protected_names(os, Some(&home), None, None, None, Some(&documents)));
             move |p: &Path| share_root_problem_for(p, os, Some(&home), &protected)
         };
         let path = |rel: &str| rel.split('/').fold(base.join("home"), |p, c| p.join(c)).to_string_lossy().into_owned();
@@ -643,7 +661,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn protected_entries_are_found_where_they_really_are() {
-        use crate::local_path::{protected_locations_for, share_root_problem_for, LocalOs};
+        use crate::local_path::{protected_names, share_root_problem_for, where_they_are, LocalOs};
         let base = std::env::temp_dir().join(format!("solanum-share-real-{:016x}", rand::random::<u64>()));
         for d in ["home/OneDrive/Dokumente/Exchange", "home/Projects", "dotfiles/ssh", "nas/Documents"] {
             std::fs::create_dir_all(d.split('/').fold(base.clone(), |p, c| p.join(c))).unwrap();
@@ -656,8 +674,8 @@ mod tests {
             let home = home.clone();
             move |p: &Path| share_root_problem_for(p, os, Some(&home), &protected)
         };
-        let unix = rule(LocalOs::Unix, protected_locations_for(LocalOs::Unix, Some(&home), None, None, None, None));
-        let windows = rule(LocalOs::Windows, protected_locations_for(LocalOs::Windows, Some(&home), None, None, None, Some(&documents)));
+        let unix = rule(LocalOs::Unix, where_they_are(protected_names(LocalOs::Unix, Some(&home), None, None, None, None)));
+        let windows = rule(LocalOs::Windows, where_they_are(protected_names(LocalOs::Windows, Some(&home), None, None, None, Some(&documents))));
         let at = |rel: &str| rel.split('/').fold(base.clone(), |p, c| p.join(c)).to_string_lossy().into_owned();
         let verdicts = [
             ("dotfiles", checked_root_for(&at("dotfiles"), None, &unix).is_err()),

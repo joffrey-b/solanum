@@ -253,6 +253,8 @@ function DesktopApp() {
     // Per-node opt-in for SHA-1 key exchange / MACs and ssh-rsa signatures.
     // Off by default; saved with the node by save_server.
     legacyAlgorithms: false,
+    // Compress the connection (zlib, after login): off, as OpenSSH's client
+    compression: false,
     // A plain terminal, with no SFTP browser, live info or Docker. Saved with
     // the node by save_server, or from the notice a limited host gets.
     terminalOnly: false,
@@ -514,14 +516,14 @@ function DesktopApp() {
   }, [addLog]);
 
   // Android: the keep-alive service (a notification, and the process kept
-  // alive in the background) runs while this window has SSH sessions open
+  // alive in the background) runs while this window has SSH or RDP sessions open
   // (F-004, F-032). Sent at every change, and once at start, which also ends
   // a service a reload left behind. A failure is reported once.
   const keepAliveSentRef = useRef<number | null>(null);
   const keepAliveFailedRef = useRef(false);
   useEffect(() => {
     if (!IS_ANDROID) return;
-    const open = sessions.filter(s => !s.kind).length;
+    const open = sessions.filter(s => !s.kind || s.kind === 'rdp').length;
     if (keepAliveSentRef.current === open) return;
     keepAliveSentRef.current = open;
     invoke("android_keep_alive", { sessions: open }).catch((e) => {
@@ -982,7 +984,7 @@ function DesktopApp() {
       id: null, name, host: "", port: 22, username: null, password: null, preservePassword: false,
       credentialId: null, folderId: null, proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [],
       authType: "custom_pass", keyId: null, autostart: false, mirrors: [], color: null, notes: "",
-      runOnConnect: "", jumpHostId: null, legacyAlgorithms: false, terminalOnly: false,
+      runOnConnect: "", jumpHostId: null, legacyAlgorithms: false, compression: false, terminalOnly: false,
       connectionType: "serial", serial: settings,
     };
     const saved = await invoke<{ id: number; persistError: string | null }>("save_server", { request });
@@ -1017,7 +1019,7 @@ function DesktopApp() {
       id: null, name, host, port: target.port, username, password: target.password || null,
       preservePassword: false, credentialId: null, folderId: null, proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [],
       authType: "custom_pass", keyId: null, autostart: false, mirrors: [], color: null,
-      notes: "", runOnConnect: "", jumpHostId: null, legacyAlgorithms: false, terminalOnly: false,
+      notes: "", runOnConnect: "", jumpHostId: null, legacyAlgorithms: false, compression: false, terminalOnly: false,
       connectionType: "rdp", rdp: defaultRdp(),
     };
     const saved = await invoke<{ id: number; persistError: string | null }>("save_server", { request });
@@ -1091,6 +1093,7 @@ function DesktopApp() {
       runOnConnect: server.run_on_connect || "",
       jumpHostId: server.jump_host_id?.toString() || "",
       legacyAlgorithms: !!server.legacy_algorithms,
+      compression: !!server.compression,
       terminalOnly: !!server.terminal_only,
       connectionType: isSerialServer(server) ? "serial" : isRdpServer(server) ? "rdp" : "ssh",
       serial: serialFromServer(server) ?? defaultSerial(),
@@ -2817,7 +2820,7 @@ function DesktopApp() {
                   folderId: newNode.folderId ? parseInt(newNode.folderId) : null,
                   proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [], authType: "custom_pass", keyId: null,
                   autostart: !!newNode.autostart, mirrors: [], color: newNode.color ?? null, notes: newNode.notes || "",
-                  runOnConnect: newNode.runOnConnect || "", jumpHostId: null, legacyAlgorithms: false, terminalOnly: false,
+                  runOnConnect: newNode.runOnConnect || "", jumpHostId: null, legacyAlgorithms: false, compression: false, terminalOnly: false,
                   connectionType: "serial",
                   serial: { ...newNode.serial, port: newNode.serial.port.trim() },
                 };
@@ -2861,7 +2864,7 @@ function DesktopApp() {
                   folderId: newNode.folderId ? parseInt(newNode.folderId) : null,
                   proxyType: "none", proxyHost: "", proxyPort: 1080, tunnels: [], authType: newNode.authType, keyId: null,
                   autostart: !!newNode.autostart, mirrors: [], color: newNode.color ?? null, notes: newNode.notes || "",
-                  runOnConnect: "", jumpHostId: newNode.jumpHostId ? parseInt(newNode.jumpHostId) : null, legacyAlgorithms: false, terminalOnly: false,
+                  runOnConnect: "", jumpHostId: newNode.jumpHostId ? parseInt(newNode.jumpHostId) : null, legacyAlgorithms: false, compression: false, terminalOnly: false,
                   connectionType: "rdp",
                   rdp: newNode.rdp,
                 };
@@ -2964,6 +2967,7 @@ function DesktopApp() {
                 runOnConnect: newNode.runOnConnect || "",
                 jumpHostId: newNode.jumpHostId ? parseInt(newNode.jumpHostId) : null,
                 legacyAlgorithms: !!newNode.legacyAlgorithms,
+                compression: !!newNode.compression,
                 terminalOnly: !!newNode.terminalOnly,
                 connectionType: "ssh",
               };

@@ -220,7 +220,7 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
     status: "progress" | "done" | "error" | "cancelled";
     /** The error, or for a finished transfer a note (an old version left on the server). */
     error?: string;
-    /** Folder downloads: entries left out because their names can't be local file names here. */
+    /** Folder downloads: entries that cannot be made here, or not where they would go. */
     skipped?: number;
     speedBps?: number;
     etaSeconds?: number;
@@ -546,7 +546,7 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
           upload/download. Stacked bottom-right, fade out shortly after the
           transfer completes. */}
       {Object.values(transfers).length > 0 && (
-        <div className="absolute bottom-3 right-3 z-50 flex flex-col gap-1.5 max-w-[280px]">
+        <div className="absolute bottom-3 right-3 z-50 flex flex-col gap-1.5 max-w-[min(280px,calc(100%-1.5rem))]">
           {Object.values(transfers).map((t) => {
             const pct = t.total > 0 ? Math.min(100, Math.round((t.bytes * 100) / t.total)) : 0;
             const tone =
@@ -616,8 +616,8 @@ const SftpWorkspace = ({ sessionId, disabled = false, serverId = 0, mirrorsConfi
                 )}
                 {t.status === "done" && (t.skipped ?? 0) > 0 && (
                   <div className="text-[9.5px] text-amber-300 truncate"
-                       title="Their names can't be used as file names on this computer (path steps, characters this system forbids, or hidden direction-changing characters). Rename them on the server to download them.">
-                    {t.skipped} skipped (unsafe names)
+                       title="Names this computer cannot use (path steps, characters this system forbids, hidden direction-changing characters), or files that would go through a link, into a folder that is here under another spelling (Docs and docs), over a start-up file, or over a file that appeared meanwhile.">
+                    {t.skipped} left out: unsafe name or place
                   </div>
                 )}
               </div>

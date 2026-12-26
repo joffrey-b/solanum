@@ -70,6 +70,8 @@ pub(crate) struct Script {
     pub ciphers: Option<Vec<russh::cipher::Name>>,
     pub macs: Option<Vec<russh::mac::Name>>,
     pub host_key_algs: Option<Vec<russh::keys::Algorithm>>,
+    /// The compression the server offers; `None` is russh's list (all of it).
+    pub compression: Option<Vec<russh::compression::Name>>,
     /// The identification string the server sends; `None` is russh's own.
     pub server_id: Option<&'static str>,
     /// An `exec` keeps its channel open after writing `exec_output` (a shell
@@ -122,6 +124,7 @@ impl Default for Script {
             ciphers: None,
             macs: None,
             host_key_algs: None,
+            compression: None,
             server_id: None,
             exec_stays_open: false,
             stall_stdin: false,
@@ -487,6 +490,9 @@ pub(crate) fn serve(script: Script, host_keys: Vec<PrivateKey>) -> Served {
     if let Some(algs) = &script.host_key_algs {
         config.preferred.key = Cow::Owned(algs.clone());
     }
+    if let Some(compression) = &script.compression {
+        config.preferred.compression = Cow::Owned(compression.clone());
+    }
     if let Some(id) = script.server_id {
         config.server_id = russh::SshId::Standard(Cow::Borrowed(id));
     }
@@ -517,6 +523,16 @@ pub(crate) async fn logged_in_forwarding(
     script: Script,
     forwarded: Option<crate::tunnel::ForwardedTargets>,
 ) -> (Arc<crate::ssh_connect::Conn<TestClient>>, Arc<Mutex<Seen>>) {
+    logged_in_with(script, forwarded, Default::default()).await.expect("handshake")
+}
+
+/// `logged_in_forwarding` under a policy that is not the default one; the
+/// error is the handshake's.
+pub(crate) async fn logged_in_with(
+    script: Script,
+    forwarded: Option<crate::tunnel::ForwardedTargets>,
+    policy: crate::ssh_connect::AlgorithmPolicy,
+) -> Result<(Arc<crate::ssh_connect::Conn<TestClient>>, Arc<Mutex<Seen>>), russh::Error> {
     let served = serve(script, vec![ed25519_key(1)]);
     let (mut handler, _) = TestClient::new();
     handler.forwarded = forwarded;
@@ -525,10 +541,10 @@ pub(crate) async fn logged_in_forwarding(
     let transport = guard.wrap(served.stream);
     handler.stalled = Some(crate::ssh_connect::StalledForwards::new(guard.writes()));
     handler.guard = Some(guard);
-    let config = Arc::new(crate::ssh_connect::build_ssh_client_config(&Default::default()));
-    let mut handle = client::connect_stream(config, transport, handler).await.expect("handshake");
+    let config = Arc::new(crate::ssh_connect::build_ssh_client_config(&policy));
+    let mut handle = client::connect_stream(config, transport, handler).await?;
     assert!(handle.authenticate_password(USER, PASSWORD).await.expect("login").success());
-    (Arc::new(crate::ssh_connect::Conn::new(handle)), served.seen)
+    Ok((Arc::new(crate::ssh_connect::Conn::new(handle)), served.seen))
 }
 
 /// Waits up to two seconds for `done` (what the server saw arrives a moment
@@ -550,10 +566,11 @@ pub(crate) const fn opens_made(with_forwarded_tcpip: bool) -> u32 {
 
 /// Opens one channel of every type a server can open towards a client, from
 /// the server's side of a connection, and lists those not refused as
-/// "administratively prohibited", with what happened instead (A-001). The
-/// client must have sent a request since its login: russh's server turns on
-/// compression only at the client's next packet, so an open sent before it
-/// would reach a client already decompressing and end the connection.
+/// "administratively prohibited", with what happened instead (A-001). With a
+/// compressed connection the client must have sent a request since its login:
+/// russh's server turns on compression only at the client's next packet, so an
+/// open sent before it would reach a client already decompressing and end the
+/// connection.
 pub(crate) async fn opens_not_refused(server: &server::Handle, with_forwarded_tcpip: bool) -> Vec<(&'static str, String)> {
     // Each open waits at most this long: a client that never answers fails
     // the test instead of hanging it.
@@ -700,6 +717,9 @@ pub(crate) struct TestClient {
     pub ended: Arc<Mutex<Option<crate::ssh_connect::ConnectionEnd>>>,
     /// The cipher, MAC and host-key algorithm the connection settled on.
     pub negotiated: Arc<Mutex<Option<(String, String, String)>>>,
+    /// The compression each key exchange settled on (the first and every
+    /// re-key), to the server and from it.
+    pub compression: Arc<Mutex<Vec<[russh::compression::Compression; 2]>>>,
 }
 
 impl TestClient {
@@ -717,6 +737,7 @@ impl TestClient {
                 refuse_rekey: false,
                 ended: Arc::default(),
                 negotiated: Arc::default(),
+                compression: Arc::default(),
             },
             offered,
         )
@@ -749,6 +770,7 @@ impl client::Handler for TestClient {
     ) -> Result<(), Self::Error> {
         *self.negotiated_kex.lock().unwrap() = Some(names.kex.as_ref().to_string());
         *self.negotiated.lock().unwrap() = Some((names.client_cipher.as_ref().to_string(), names.client_mac.as_ref().to_string(), names.key.as_str().to_string()));
+        self.compression.lock().unwrap().push([names.client_compression.clone(), names.server_compression.clone()]);
         Ok(())
     }
 

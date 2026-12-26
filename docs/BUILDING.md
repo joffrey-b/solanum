@@ -45,8 +45,9 @@ npm run check:versions                  # every manifest names the same version;
 npm run check:licenses                  # THIRD-PARTY-LICENSES.txt matches the lockfiles (after a dependency change: npm run licenses)
 npm run build                           # typecheck + production frontend bundle
 cd src-tauri && cargo test --locked --lib   # Rust unit tests (vault crypto, profile files, sandbox policy, ...)
+bash scripts/check-foreign.sh windows   # on Linux: type-checks the Windows code (or `macos`), which nothing else here compiles
 bash scripts/ssh-test-server/run-live-tests.sh   # live SSH tests against throwaway sshd containers (Docker)
 bash scripts/rdp-test-server/run-live-tests.sh   # live RDP tests against a throwaway xrdp container (Docker); with SOLANUM_RDP_HOST/PORT/USER/PASSWORD set, a Windows server too
 ```
 
-Every push to `main` and every pull request runs these on GitHub Actions (`.github/workflows/ci.yml`, Linux and Windows) and on GitLab CI (`.gitlab-ci.yml`, which also builds the Linux and Windows installers and an Android APK), along with `cargo clippy`, where the correctness, suspicious and perf lints fail the build. Releases are built from `v*` tags by `.github/workflows/release.yml`, which signs the APK in a job of its own so that no dependency's build step shares a job with the key. All GitHub Actions are pinned to commit SHAs. Linux build dependencies for CI are installed by `scripts/ci-linux-deps.sh`.
+Every push to `main` and every pull request runs these on GitHub Actions (`.github/workflows/ci.yml`, Linux and Windows) and on GitLab CI (`.gitlab-ci.yml`, which also builds the Linux and Windows installers and an Android APK), along with `cargo clippy`, where the correctness, suspicious and perf lints fail the build. Releases are built from `v*` tags by `.github/workflows/release.yml`, which signs the APK in a job of its own so that no dependency's build step shares a job with the key, and runs the tests of how files are written on macOS. All GitHub Actions are pinned to commit SHAs. Linux build dependencies for CI are installed by `scripts/ci-linux-deps.sh`.

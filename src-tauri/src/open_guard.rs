@@ -713,7 +713,7 @@ struct FileStamp {
 /// when the file exists but may not be opened.
 pub(crate) fn check_local_open(path: &str, platform: Platform) -> Result<LocalOpen, String> {
     use std::io::Read;
-    let resolved = crate::local_path::guard_local_path(path, crate::local_path::LocalAccess::Read)?;
+    let resolved = crate::local_path::guard_local_path(path)?;
     let meta = std::fs::metadata(&resolved).map_err(|e| format!("Cannot open {}: {e}", visible_text(path)))?;
     if meta.is_dir() {
         return Err("[OPEN_REFUSED] It is a folder; Solanum opens folders in its own file browser.".into());

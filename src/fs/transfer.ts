@@ -58,13 +58,13 @@ export async function transferFile(
     return;
   }
 
-  // local → remote: SFTP upload reads straight from disk. Same
-  // parent-only convention for directories as the download side above.
+  // local → remote: SFTP upload reads straight from disk. The window names the
+  // file or folder on the server.
   if (src.provider.id === "local" && dest.provider.id === "remote") {
     await invoke(src.isDir ? "sftp_upload_dir" : "sftp_upload_file", {
       sessionId: (dest.provider as RemoteFileProvider).sessionId,
       localPath: src.path,
-      remotePath: src.isDir ? dest.dir : dest.provider.joinPath(dest.dir, src.name),
+      remotePath: dest.provider.joinPath(dest.dir, src.name),
       overwrite,
     });
     return;

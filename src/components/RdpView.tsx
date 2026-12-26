@@ -9,7 +9,12 @@ import { ALT, CTRL, DELETE, LEFT, RIGHT, TAB, WINDOWS, chord, scancodeOf, type K
 import { reconnectDelay, retriesAfter } from "../util/rdpReconnect";
 import { formatSize } from "../util/formatSize";
 import { enterFullscreen, leaveFullscreen } from "../util/fullscreen";
-import { IS_WINDOWS } from "../util/platform";
+import { IS_ANDROID, IS_WINDOWS } from "../util/platform";
+import { TEXT_SIZE_KEY, phoneDesktop, textSizeOf, type TextSize } from "../util/rdpPhone";
+import { Modifiers } from "../util/rdpModifiers";
+import { ScreenHolder, type ScreenSize } from "../util/rdpScreen";
+import { layoutOf } from "../util/rdpText";
+import RdpTouch, { type PointerShape } from "./RdpTouch";
 
 // An RDP server's tab (schema 8). Like SerialView, not a branch of
 // SessionView: there is no SSH connection and no terminal. It keeps the same
@@ -50,6 +55,7 @@ type InputEvent =
   | { t: "move"; x: number; y: number }
   | { t: "button"; button: number; down: boolean }
   | { t: "wheel"; vertical: boolean; units: number }
+  | { t: "text"; text: string }
   | KeyEvent
   | { t: "releaseAll" };
 
@@ -62,6 +68,47 @@ const RIBBON_PINNED_KEY = "solanum-rdp-ribbon-pinned";
 // The width (CSS pixels) below which the toolbar's key buttons go into a menu:
 // all of them, the server's name and its desktop's size need about this much.
 const COMPACT_BELOW = 1100;
+
+const savedTextSize = (): TextSize => {
+  try {
+    return textSizeOf(localStorage.getItem(TEXT_SIZE_KEY));
+  } catch {
+    return textSizeOf(null);
+  }
+};
+
+/** Android's side of a remote desktop: its bars, the screen kept on. */
+const androidScreen = new ScreenHolder((shown, fullscreen, used) => invoke<ScreenSize>("android_remote_desktop", { shown, fullscreen, used }));
+
+/** Orders what Rust is told about the clipboard (`rdp_clipboard`'s `turn`),
+ * for every tab and every connection. */
+let clipboardTurn = 0;
+
+/** How often a phone's desktop says it is seen, input or not: Rust answers
+ * then that its channel stalled, which someone who only watches would not
+ * notice (ms). */
+const SEEN_EVERY = 15_000;
+
+/** The desktop's size on a phone: the screen's own, not the tab's. Android
+ * says it, less the camera's cutout; the page's own idea of it otherwise. */
+const phoneSize = async (textSize: TextSize) => {
+  const late = new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1000));
+  const ratio = window.devicePixelRatio || 1;
+  const { width, height } = (await Promise.race([androidScreen.size(), late])) ?? {
+    width: Math.round(window.screen.width * ratio),
+    height: Math.round(window.screen.height * ratio),
+  };
+  return phoneDesktop(width, height, textSize);
+};
+
+/** What Rust says without its code: "[RDP] BUSY: the server ..." */
+const reasonOf = (e: unknown) => String(e).replace(/^\[[A-Z]+\] [A-Z_]+: /, "");
+
+/** A phone, not a tablet: its remote desktop takes the whole screen by itself. */
+const isPhone = () => IS_ANDROID && Math.min(window.screen.width, window.screen.height) < 600;
+
+/** Test builds only (VITE_RDP_STATS=1): how fast pictures arrive and are drawn. */
+const SHOW_STATS = import.meta.env.VITE_RDP_STATS === "1";
 
 /** How far ahead sound is scheduled (rdp_sound::WINDOW_LATENCY), and how far
  * it may run behind before blocks are dropped (seconds). */
@@ -80,6 +127,8 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const ctxRef = useRef<CanvasRenderingContext2D | null>(null);
   const [phase, setPhase] = useState<Phase>("connecting");
+  const phaseRef = useRef<Phase>("connecting");
+  phaseRef.current = phase;
   // The desktop in its own pixels, and the scale (percent) its server was
   // told: it is shown at w x h * 100 / scale CSS pixels.
   const [desktop, setDesktop] = useState<{ w: number; h: number; scale: number } | null>(null);
@@ -92,9 +141,28 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const [ended, setEnded] = useState<{ code: number; text: string } | null>(null);
   const [password, setPassword] = useState("");
   const [cursor, setCursor] = useState("default");
+  // Android draws the pointer itself (RdpTouch): the image as the server sent
+  // it. The rest of what a phone needs beside the canvas: the field its
+  // keyboard types into, the keys held for the next one, and what the server
+  // was told and takes.
+  const [pointer, setPointer] = useState<PointerShape>("default");
+  const fieldRef = useRef<HTMLInputElement>(null);
+  const [modifiers] = useState(() => new Modifiers());
+  const [unicode, setUnicode] = useState(true);
+  const [layout, setLayout] = useState(() => layoutOf(navigator.language));
+  const [textSize, setTextSize] = useState(savedTextSize);
   // A short notice over the desktop (files ready to paste, saved, refused).
   const [notice, setNotice] = useState<{ level: LogLevel; text: string } | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
+  const showNotice = (level: LogLevel, text: string) => {
+    setNotice({ level, text });
+    window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => setNotice(null), 6000);
+  };
+  // Whose screen this is, when a desktop took all of it by itself: beside the
+  // notices, so that none of them (a server can cause some) replaces it.
+  const [whose, setWhose] = useState(false);
+  const whoseTimer = useRef<number | undefined>(undefined);
   // Files copied on the server, too many to fetch by themselves: "Save to…".
   const [filesOffer, setFilesOffer] = useState<{ count: number; total: number; offer: number } | null>(null);
   // Full screen: the window fills the screen and this tab fills the window; a
@@ -103,6 +171,8 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const fullscreenRef = useRef(false);
   // The window was maximized before full screen (Windows: `enterFullscreen`).
   const remaximizeRef = useRef(false);
+  // On a phone the tab fills the screen by itself, once: leaving it stays.
+  const autoFullscreen = useRef(false);
   const [ribbon, setRibbon] = useState(false);
   const ribbonTimer = useRef<number | undefined>(undefined);
   // Pinned, the ribbon stays shown; remembered for every RDP tab.
@@ -124,6 +194,43 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     canvasRef.current?.focus();
   };
   const fits = session.rdp?.fit !== false;
+  // A hidden tab stays mounted: whatever it does by itself (connecting again,
+  // most of all) must not take the focus, and with it the keys and the
+  // clipboard, from the tab in use.
+  const tabShownRef = useRef(tabShown);
+  tabShownRef.current = tabShown;
+  const focusDesktop = () => {
+    // On a phone, not while its keyboard is open: it would close.
+    const typing = fieldRef.current !== null && document.activeElement === fieldRef.current;
+    if (tabShownRef.current && !typing) canvasRef.current?.focus();
+  };
+  const stats = useRef({ pictures: 0, bytes: 0, drawing: 0, burstStart: 0, burstEnd: 0, burstBytes: 0, burst: "" });
+  const [statsText, setStatsText] = useState("");
+  useEffect(() => {
+    if (!SHOW_STATS) return;
+    const t = window.setInterval(() => {
+      const s = stats.current;
+      const each = s.pictures ? s.drawing / s.pictures : 0;
+      setStatsText(`${s.pictures} pict/s · ${(s.bytes / 1048576).toFixed(1)} MiB/s · ${each.toFixed(1)} ms each · last large change: ${s.burst || "none yet"}`);
+      s.pictures = s.bytes = s.drawing = 0;
+    }, 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  // A run of pictures without a pause of 60 ms is one change of the desktop.
+  const countPicture = (bytes: number, start: number) => {
+    const s = stats.current;
+    const end = performance.now();
+    if (start - s.burstEnd > 60) {
+      s.burstStart = start;
+      s.burstBytes = 0;
+    }
+    s.burstEnd = end;
+    s.burstBytes += bytes;
+    s.pictures += 1;
+    s.bytes += bytes;
+    s.drawing += end - start;
+    if (s.burstBytes > 2 * 1048576) s.burst = `${(s.burstBytes / 1048576).toFixed(1)} MiB in ${Math.round(end - s.burstStart)} ms`;
+  };
   // Each connect gets its own number: messages of an older channel (a
   // reconnect meanwhile) are ignored.
   const attempt = useRef(0);
@@ -166,7 +273,8 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     }
     // A full queue (the server stopped reading) or a session that has just
     // ended refuses input; the tab shows the end anyway.
-    if (events.length) invoke("rdp_input", { sessionId: session.id, events }).catch(() => {});
+    const mine = attempt.current;
+    if (events.length) invoke("rdp_input", { sessionId: session.id, events }).catch((e) => refusedRef.current(mine, e));
   }, [session.id]);
 
   const send = useCallback((...events: InputEvent[]) => {
@@ -180,13 +288,18 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     return d ? toDesktop(e.clientX - r.left, e.clientY - r.top, r.width, r.height, d.w, d.h) : { x: 0, y: 0 };
   };
 
-  const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (phase !== "connected") return;
-    pendingMove.current = position(e);
+  const moveTo = (x: number, y: number) => {
+    pendingMove.current = { x, y };
     if (!moveScheduled.current) {
       moveScheduled.current = true;
       requestAnimationFrame(flush);
     }
+  };
+
+  const onMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (phase !== "connected") return;
+    const { x, y } = position(e);
+    moveTo(x, y);
   };
 
   const onMouseButton = (e: React.MouseEvent<HTMLCanvasElement>, down: boolean) => {
@@ -222,7 +335,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     if (events.length) send(...events);
   };
 
-  const onKey = (e: React.KeyboardEvent<HTMLCanvasElement>, down: boolean) => {
+  const onKey = (e: React.KeyboardEvent<HTMLElement>, down: boolean) => {
     if (phase !== "connected") return;
     // Ctrl+Alt+Enter is Solanum's: full screen on and off (never sent).
     if (e.code === "Enter" && e.ctrlKey && e.altKey) {
@@ -282,7 +395,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const monitorsOpened = useRef(false);
   const openMonitors = () => {
     invoke("rdp_open_monitors", { sessionId: session.id }).catch((e) => {
-      setNotice({ level: "warn", text: String(e).replace(/^\[[A-Z]+\] [A-Z_]+: /, "") });
+      setNotice({ level: "warn", text: reasonOf(e) });
     });
   };
 
@@ -297,22 +410,52 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const syncClipboard = useCallback((inUse: boolean) => {
     if (clipboardInUse.current === inUse) return;
     clipboardInUse.current = inUse;
-    invoke("rdp_clipboard", { sessionId: session.id, active: inUse }).catch(() => {});
+    clipboardTurn += 1;
+    invoke("rdp_clipboard", { sessionId: session.id, turn: clipboardTurn, active: inUse }).catch(() => {});
   }, [session.id]);
-  const canvasInUse = () => document.activeElement === canvasRef.current && document.hasFocus();
+  // On a phone the field its keyboard types into is the desktop as well.
+  const holdsFocus = (e: Element | null) => e !== null && (e === canvasRef.current || e === fieldRef.current);
+  const canvasInUse = () => holdsFocus(document.activeElement) && document.hasFocus();
+  // Android lets an app read the clipboard once its window has the focus, and
+  // may tell the page about that a moment too early.
+  const enterTimer = useRef<number | undefined>(undefined);
+  const enterDesktop = useCallback(() => {
+    if (!IS_ANDROID) {
+      syncClipboard(document.hasFocus());
+      return;
+    }
+    window.clearTimeout(enterTimer.current);
+    enterTimer.current = window.setTimeout(() => {
+      if (canvasInUse()) syncClipboard(true);
+    }, 300);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncClipboard]);
+  const leaveDesktop = (e: React.FocusEvent<HTMLElement>) => {
+    if (holdsFocus(e.relatedTarget as Element | null)) return;
+    window.clearTimeout(enterTimer.current);
+    syncClipboard(false);
+    if (phase === "connected") send({ t: "releaseAll" });
+    modifiers.forget();
+  };
 
   useEffect(() => {
     const onWindowFocus = () => {
-      if (document.activeElement === canvasRef.current) syncClipboard(true);
+      if (!holdsFocus(document.activeElement)) return;
+      if (IS_ANDROID) enterDesktop();
+      else syncClipboard(true);
     };
-    const onWindowBlur = () => syncClipboard(false);
+    const onWindowBlur = () => {
+      window.clearTimeout(enterTimer.current);
+      syncClipboard(false);
+    };
     window.addEventListener("focus", onWindowFocus);
     window.addEventListener("blur", onWindowBlur);
     return () => {
+      window.clearTimeout(enterTimer.current);
       window.removeEventListener("focus", onWindowFocus);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [syncClipboard]);
+  }, [syncClipboard, enterDesktop]);
 
   // A hidden tab keeps nothing: WebKit on macOS does not move the focus when
   // another view's button is clicked.
@@ -369,7 +512,10 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     const ctx = c.getContext("2d");
     if (!ctx) return;
     ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, offset, width * height * 4), width, height), 0, 0);
-    setCursor(`url("${c.toDataURL("image/png")}") ${Math.min(hotX, width - 1)} ${Math.min(hotY, height - 1)}, default`);
+    const [x, y] = [Math.min(hotX, width - 1), Math.min(hotY, height - 1)];
+    const url = c.toDataURL("image/png");
+    setCursor(`url("${url}") ${x} ${y}, default`);
+    if (IS_ANDROID) setPointer({ url, w: width, h: height, hotX: x, hotY: y });
   };
 
   const onMessage = useCallback((buf: ArrayBuffer) => {
@@ -377,11 +523,13 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     switch (m.kind) {
       case "rects": {
         const ctx = ctxRef.current;
+        const start = SHOW_STATS ? performance.now() : 0;
         if (ctx) {
           for (const r of m.rects) {
             ctx.putImageData(new ImageData(new Uint8ClampedArray(buf, r.offset, r.w * r.h * 4), r.w, r.h), r.x, r.y);
           }
         }
+        if (SHOW_STATS) countPicture(buf.byteLength, start);
         invoke("rdp_ack", { sessionId: session.id, bytes: buf.byteLength }).catch(() => {});
         break;
       }
@@ -395,15 +543,22 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
         desktopRef.current = { w: m.width, h: m.height, scale: m.scale };
         retryAttempt.current = 0;
         // The other monitors' windows, once per connection.
-        if (!monitorsOpened.current && (session.rdp?.monitors ?? 1) > 1) {
+        if (!IS_ANDROID && !monitorsOpened.current && (session.rdp?.monitors ?? 1) > 1) {
           monitorsOpened.current = true;
           openMonitors();
         }
         setDesktop({ w: m.width, h: m.height, scale: m.scale });
         setPrompt(null);
         setPhase("connected");
+        if (isPhone() && !fullscreenRef.current && tabShownRef.current && !autoFullscreen.current) {
+          autoFullscreen.current = true;
+          void setWindowFullscreen(true);
+          setWhose(true);
+          window.clearTimeout(whoseTimer.current);
+          whoseTimer.current = window.setTimeout(() => setWhose(false), 6000);
+        }
         requestAnimationFrame(() => {
-          canvasRef.current?.focus();
+          focusDesktop();
           // A canvas that already had the focus gets no focus event.
           syncClipboard(canvasInUse());
         });
@@ -414,9 +569,15 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
         break;
       case "pointerDefault":
         setCursor("default");
+        setPointer("default");
         break;
       case "pointerHidden":
         setCursor("none");
+        setPointer("hidden");
+        break;
+      case "keyboard":
+        setUnicode(m.unicode);
+        setLayout(m.layout || layoutOf(navigator.language));
         break;
       case "log":
         setLog((l) => [...l.slice(-49), { level: m.level, text: m.text }]);
@@ -431,9 +592,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
         playAudio(buf, m.channels, m.rate, m.offset, m.frames);
         break;
       case "notice":
-        setNotice({ level: m.level, text: m.text });
-        window.clearTimeout(noticeTimer.current);
-        noticeTimer.current = window.setTimeout(() => setNotice(null), 6000);
+        showNotice(m.level, m.text);
         break;
       case "filesOffer":
         setFilesOffer({ count: m.count, total: m.total, offer: m.offer });
@@ -456,6 +615,10 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   // connect ends it.
   const connect = useCallback((typedPassword?: string, auto = false) => {
     const mine = ++attempt.current;
+    phaseRef.current = "connecting";
+    // What was meant for the session before is not for this one.
+    queue.current = [];
+    pendingMove.current = null;
     monitorsOpened.current = false;
     clipboardInUse.current = null;
     window.clearTimeout(retryTimer.current);
@@ -469,20 +632,109 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     setPrompt(null);
     setLog([]);
     setCursor("default");
+    setPointer("default");
+    modifiers.reset();
+    waitingToRetry.current = false;
     const wrap = wrapRef.current;
-    const width = Math.max(1, Math.floor(wrap?.clientWidth ?? 1024));
-    const height = Math.max(1, Math.floor(wrap?.clientHeight ?? 768));
     const frames = new Channel<ArrayBuffer | number[]>();
     frames.onmessage = (message) => {
       if (attempt.current === mine) onMessage(toArrayBuffer(message));
     };
-    invoke("rdp_connect", { sessionId: session.id, serverId: session.serverId, width, height, scale: currentScreenScale(), password: password || null, frames })
-      .catch((e) => {
-        if (attempt.current !== mine) return;
-        setEnded({ code: EndKind.Failed, text: String(e).replace(/^\[[A-Z]+\] [A-Z_]+: /, "") });
-        setPhase("ended");
+    const start = ({ width, height, scale }: { width: number; height: number; scale: number }) => {
+      if (attempt.current !== mine) return;
+      // A server left to its own layout is told the phone's: the keys of a
+      // shortcut are found with it (rdpText). Rust answers with the one it
+      // told (the "keyboard" message).
+      const keyboardLayout = IS_ANDROID ? layoutOf(navigator.language) : null;
+      invoke("rdp_connect", { sessionId: session.id, serverId: session.serverId, width, height, scale, password: password || null, keyboardLayout, frames })
+        .then(() => {
+          if (attempt.current === mine && !visibleRef.current) tellVisible();
+        })
+        .catch((e) => {
+          if (attempt.current !== mine) return;
+          setEnded({ code: EndKind.Failed, text: reasonOf(e) });
+          setPhase("ended");
+        });
+    };
+    if (IS_ANDROID) void phoneSize(savedTextSize()).then(start);
+    else {
+      start({
+        width: Math.max(1, Math.floor(wrap?.clientWidth ?? 1024)),
+        height: Math.max(1, Math.floor(wrap?.clientHeight ?? 768)),
+        scale: currentScreenScale(),
       });
-  }, [session.id, session.serverId, onMessage]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, session.serverId, onMessage, modifiers]);
+
+  // ---- Shown or not (Android) ------------------------------------------------
+  // A phone's desktop is drawn and heard only while it can be seen: Rust is
+  // told when its tab is hidden, or Solanum is in the background. Nothing
+  // connects by itself meanwhile; that waits until it is back.
+  const [pageShown, setPageShown] = useState(() => document.visibilityState !== "hidden");
+  useEffect(() => {
+    if (!IS_ANDROID) return;
+    const changed = () => setPageShown(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, []);
+  const visible = !IS_ANDROID || (tabShown && pageShown);
+  const visibleRef = useRef(visible);
+  const waitingToRetry = useRef(false);
+  const tellVisible = () => {
+    const mine = attempt.current;
+    invoke("rdp_visible", { sessionId: session.id, visible: visibleRef.current }).catch((e) => refusedRef.current(mine, e));
+  };
+  useEffect(() => {
+    if (visibleRef.current === visible) return;
+    visibleRef.current = visible;
+    if (phaseRef.current !== "ended") tellVisible();
+    else if (visible && waitingToRetry.current) connect(undefined, true);
+    else if (!visible && retryTimer.current !== undefined) {
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
+      waitingToRetry.current = true;
+      setRetry(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible]);
+  useEffect(() => {
+    if (!IS_ANDROID || !visible || phase !== "connected") return;
+    const t = window.setInterval(tellVisible, SEEN_EVERY);
+    return () => window.clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, phase]);
+
+  // What a session of attempt `mine` answers when it takes nothing from this
+  // page any more (Android). It stopped taking pictures: connect again, or,
+  // while nobody sees it, once it is seen. It is gone, and its end never came
+  // (a message lost while the page slept): that is a lost connection.
+  const refusedRef = useRef<(mine: number, e: unknown) => void>(() => {});
+  refusedRef.current = (mine, e) => {
+    if (!IS_ANDROID || attempt.current !== mine) return;
+    const text = String(e);
+    const lost = () => {
+      attempt.current += 1;
+      stopAudio();
+      setPrompt(null);
+      setEnded({ code: EndKind.Lost, text: "The connection was lost." });
+      phaseRef.current = "ended";
+      setPhase("ended");
+    };
+    if (text.includes("BUSY")) showNotice("warn", reasonOf(e));
+    else if (phaseRef.current !== "connected") return;
+    else if (text.includes("WINDOW_STALLED")) {
+      if (visibleRef.current) connect(undefined, true);
+      else {
+        invoke("rdp_disconnect", { sessionId: session.id }).catch(() => {});
+        lost();
+      }
+    } else if (text.includes("NOT_CONNECTED")) {
+      window.setTimeout(() => {
+        if (attempt.current === mine && phaseRef.current === "connected") lost();
+      }, 1500);
+    }
+  };
 
   // Connect when the tab opens; disconnect when it closes (the session stays
   // signed in on the server, as with the Windows client).
@@ -508,6 +760,11 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     }
     const next = retryAttempt.current + 1;
     retryAttempt.current = next;
+    // On a phone, not while nobody sees it: when it is back.
+    if (!visibleRef.current) {
+      waitingToRetry.current = true;
+      return;
+    }
     const delay = reconnectDelay(next);
     setRetry({ attempt: next, at: Date.now() + delay });
     retryTimer.current = window.setTimeout(() => connect(undefined, true), delay);
@@ -523,6 +780,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     window.clearTimeout(retryTimer.current);
     retryTimer.current = undefined;
     retryAttempt.current = 0;
+    waitingToRetry.current = false;
     setRetry(null);
   };
 
@@ -539,15 +797,14 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   // asked to change the desktop to it (rdp_resize), and the new size arrives
   // as a new desktop message.
   const resizeTimer = useRef<number | undefined>(undefined);
-  const phaseRef = useRef<Phase>("connecting");
-  phaseRef.current = phase;
   useEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap) return;
     const update = () => {
       const d = desktopRef.current;
       setShown(d ? fitDesktop((d.w * 100) / d.scale, (d.h * 100) / d.scale, wrap.clientWidth, wrap.clientHeight) : null);
-      if (!fits) return;
+      // On a phone the desktop keeps the screen's size however it is held.
+      if (!fits || IS_ANDROID) return;
       window.clearTimeout(resizeTimer.current);
       resizeTimer.current = window.setTimeout(() => {
         const cur = desktopRef.current;
@@ -591,6 +848,21 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
   const setWindowFullscreen = async (on: boolean) => {
     fullscreenRef.current = on;
     setFullscreen(on);
+    // Android has no window to resize: the tab covers the page, and Android
+    // hides its bars (androidScreen). Its Back goes back in the page while
+    // there is somewhere to go: an entry of the history that leaves full
+    // screen when it is left.
+    if (IS_ANDROID) {
+      if (on) {
+        historyEntry.current = true;
+        window.history.pushState({ solanumRdp: session.id }, "");
+      } else if (historyEntry.current) {
+        historyEntry.current = false;
+        window.history.back();
+      }
+      requestAnimationFrame(focusDesktop);
+      return;
+    }
     try {
       if (on) {
         remaximizeRef.current = await enterFullscreen(getCurrentWindow(), IS_WINDOWS);
@@ -603,21 +875,62 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
       setLog((l) => [...l, { level: "warn", text: `Full screen: ${e}` }]);
     }
     if (on) showRibbon(2500);
-    requestAnimationFrame(() => canvasRef.current?.focus());
+    requestAnimationFrame(focusDesktop);
   };
   const toggleFullscreen = () => setWindowFullscreen(!fullscreenRef.current);
 
+  // Android: Back, the bars, the screen kept on, and a tab that is hidden.
+  const historyEntry = useRef(false);
+  useEffect(() => {
+    if (!IS_ANDROID) return;
+    const onPop = () => {
+      if (!historyEntry.current) return;
+      historyEntry.current = false;
+      void setWindowFullscreen(false);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      if (historyEntry.current) window.history.back();
+      androidScreen.set(session.id, null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id]);
+  useEffect(() => {
+    if (!IS_ANDROID) return;
+    // Connecting again in full screen keeps it.
+    androidScreen.set(session.id, tabShown && (phase === "connected" || (fullscreen && phase === "connecting")) ? fullscreen : null);
+    if (!tabShown && fullscreenRef.current) void setWindowFullscreen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, tabShown, phase, fullscreen]);
+
+  const chooseTextSize = async (size: TextSize) => {
+    setTextSize(size);
+    try {
+      localStorage.setItem(TEXT_SIZE_KEY, size);
+    } catch {
+      /* not remembered, still applied */
+    }
+    const { width, height, scale } = await phoneSize(size);
+    invoke("rdp_resize", { sessionId: session.id, width, height, scale }).catch(() => {});
+  };
+
   // Leaving full screen when the session ends or the tab goes.
   useEffect(() => {
-    if (phase === "ended" && fullscreenRef.current) void setWindowFullscreen(false);
+    if (phase === "ended" && fullscreenRef.current) {
+      // A phone's desktop that comes back takes the screen again.
+      autoFullscreen.current = false;
+      void setWindowFullscreen(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase]);
   useEffect(() => () => {
     window.clearTimeout(ribbonTimer.current);
     window.clearTimeout(retryTimer.current);
     window.clearTimeout(noticeTimer.current);
+    window.clearTimeout(whoseTimer.current);
     stopAudio();
-    if (fullscreenRef.current) leaveFullscreen(getCurrentWindow(), remaximizeRef.current).catch(() => {});
+    if (fullscreenRef.current && !IS_ANDROID) leaveFullscreen(getCurrentWindow(), remaximizeRef.current).catch(() => {});
   }, []);
 
   const answerCertificate = async (accepted: boolean) => {
@@ -665,7 +978,24 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
     </>
   );
 
-  const controls = (
+  // Android's are in RdpTouch, behind a handle; these two are the toolbar's.
+  const androidControls = (
+    <>
+      <button onClick={() => void toggleFullscreen()} title="Full screen" aria-label="Full screen" className={`${keyButton} h-8 w-9 justify-center`}>
+        <Maximize2 size={14} />
+      </button>
+      <button
+        onClick={() => invoke("rdp_disconnect", { sessionId: session.id }).catch(() => {})}
+        title="Disconnect: the session stays signed in on the server"
+        aria-label="Disconnect"
+        className={`${keyButton} h-8 w-9 justify-center`}
+      >
+        <Unplug size={14} />
+      </button>
+    </>
+  );
+
+  const controls = IS_ANDROID ? androidControls : (
     <>
       {(session.rdp?.monitors ?? 1) > 1 && (
         <button onClick={() => { openMonitors(); canvasRef.current?.focus(); }} title="Open the windows of the other monitors (one closed meanwhile)" className={keyButton}>
@@ -709,7 +1039,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
 
   return (
     <div ref={viewRef} className={fullscreen ? "fixed inset-0 z-[300] flex flex-col overflow-hidden bg-black" : "flex-1 flex flex-col h-full overflow-hidden bg-[#09090b]"}>
-      {fullscreen && phase === "connected" && (
+      {fullscreen && phase === "connected" && !IS_ANDROID && (
         <>
           {/* Where pointing shows the ribbon: the top edge's middle, a strip
               thin enough to leave the remote desktop's own top to it. */}
@@ -764,9 +1094,14 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
         </button>
       </div>
 
-      <div ref={wrapRef} className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden bg-black">
-        {phase === "connected" && (notice || filesOffer) && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 w-max max-w-[92%] space-y-2">
+      <div ref={wrapRef} className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden bg-black ${IS_ANDROID && phase === "connected" ? "touch-none select-none" : ""}`}>
+        {SHOW_STATS && phase === "connected" && (
+          <div className="absolute top-1 left-1 z-20 px-2 py-1 rounded bg-black/70 text-[10px] font-mono text-emerald-300 pointer-events-none">{statsText}</div>
+        )}
+        {phase === "connected" && (notice || filesOffer || whose) && (
+          // Whose screen this is goes above the pointer (RdpTouch, z-20),
+          // whose picture is the server's.
+          <div className={`absolute ${IS_ANDROID ? "top-9 pointer-events-none" : "bottom-3"} ${whose ? "z-30" : "z-20"} left-1/2 -translate-x-1/2 w-max max-w-[92%] space-y-2`}>
             {filesOffer && (
               <div className="flex items-center gap-3 px-3 py-2 rounded-lg border border-white/10 bg-[#111114]/95 shadow-2xl text-[12px] text-zinc-200">
                 <span className="min-w-0">
@@ -777,7 +1112,7 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
                     try {
                       if (await invoke<boolean>("rdp_save_files", { sessionId: session.id, offer: filesOffer.offer })) setFilesOffer(null);
                     } catch (e) {
-                      setNotice({ level: "warn", text: String(e).replace(/^\[[A-Z]+\] [A-Z_]+: /, "") });
+                      setNotice({ level: "warn", text: reasonOf(e) });
                     }
                     canvasRef.current?.focus();
                   }}
@@ -797,6 +1132,11 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
                 </button>
               </div>
             )}
+            {whose && (
+              <div role="status" className="px-3 py-2 rounded-lg border border-white/10 bg-[#111114]/95 shadow-2xl text-[12px] text-zinc-200">
+                All you see now is {session.serverName}. Back leaves full screen.
+              </div>
+            )}
             {notice && (
               <div role="status" className={`px-3 py-2 rounded-lg border border-white/10 bg-[#111114]/95 shadow-2xl text-[12px] ${LOG_COLOURS[notice.level]}`}>
                 {notice.text}
@@ -808,11 +1148,11 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
           ref={canvasRef}
           tabIndex={0}
           aria-label={`Remote desktop of ${session.serverName}`}
-          className={`outline-none ${phase === "connected" ? "" : "opacity-30"}`}
+          className={`outline-none ${phase === "connected" ? "" : "opacity-30"} ${IS_ANDROID ? "absolute left-0 top-0 origin-top-left max-w-none" : ""}`}
           style={{
             cursor: phase === "connected" ? cursor : "default",
-            width: shown ? `${shown.width}px` : undefined,
-            height: shown ? `${shown.height}px` : undefined,
+            // On Android its size and place are RdpTouch's, which zooms it.
+            ...(IS_ANDROID ? {} : { width: shown ? `${shown.width}px` : undefined, height: shown ? `${shown.height}px` : undefined }),
             visibility: desktop ? "visible" : "hidden",
           }}
           onMouseMove={onMouseMove}
@@ -822,12 +1162,36 @@ const RdpView = ({ session, shown: tabShown = true, onClose, onStatusChange, onT
           onWheel={onWheel}
           onKeyDown={(e) => onKey(e, true)}
           onKeyUp={(e) => onKey(e, false)}
-          onFocus={() => syncClipboard(document.hasFocus())}
-          onBlur={() => {
-            syncClipboard(false);
-            if (phase === "connected") send({ t: "releaseAll" });
-          }}
+          onFocus={enterDesktop}
+          onBlur={leaveDesktop}
         />
+
+        {IS_ANDROID && phase === "connected" && desktop && (
+          <RdpTouch
+            serverName={session.serverName}
+            canvas={canvasRef}
+            box={wrapRef}
+            field={fieldRef}
+            modifiers={modifiers}
+            desktop={desktop}
+            pointer={pointer}
+            unicode={unicode}
+            layout={layout}
+            shown={tabShown}
+            fullscreen={fullscreen}
+            textSize={fits ? textSize : null}
+            send={send}
+            moveTo={moveTo}
+            onKey={onKey}
+            onFocus={enterDesktop}
+            onBlur={leaveDesktop}
+            onUse={() => { resumeAudio(); androidScreen.used(); }}
+            onTextSize={(size) => void chooseTextSize(size)}
+            onFullscreen={() => void toggleFullscreen()}
+            onDisconnect={() => { invoke("rdp_disconnect", { sessionId: session.id }).catch(() => {}); }}
+            onNotice={(text) => showNotice("warn", text)}
+          />
+        )}
 
         {phase !== "connected" && (
           <div className="absolute inset-0 overflow-y-auto custom-scrollbar flex items-start justify-center p-6">

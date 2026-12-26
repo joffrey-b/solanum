@@ -1,6 +1,6 @@
 [package]
 name = "solanum"
-version = "1.1.4"
+version = "1.2.0"
 description = "Solanum SSH Client"
 authors = ["joffrey-b"]
 license = "GPL-3.0-only"
@@ -134,13 +134,6 @@ notify = "6.1.1"
 # generating spurious traffic. Pairs cleanly with the `notify` 6.x crate
 # we already use elsewhere.
 notify-debouncer-mini = "0.4"
-# Used by the mirror module to stamp downloaded files with the remote's
-# mtime. Without it, every freshly-downloaded file has local mtime = now,
-# which would make the next dry-run treat the local copy as "newer" and
-# offer to re-upload it back. set_file_mtime is a single syscall and
-# `filetime` is the standard crate for it (works on Rust 1.70 — std::fs
-# alternatives need 1.75+).
-filetime = "0.2"
 # Content-hash compare in the mirror's initial reconciliation. We trust
 # size+mtime as a quick equality check (matching rsync's default), but
 # when sizes match and mtimes drift we hash both sides and only count
@@ -153,6 +146,10 @@ sha2 = "0.10"
 # Version 0.11, as russh uses it: already built on every target.
 sha1 = "0.11"
 regex = "1.10"
+# Whether two names are the same one, their accents apart or not: a Mac's disks take
+# them for one and do not always give back the form they got (local_path.rs,
+# inside/unix.rs). Already built for the names of servers (`url`), with the same data.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 # HTTP client. Its ONLY use is the anonymous GitHub release check in about.rs
 # (no cloud, no account, no telemetry). rustls-tls so we don't drag in OpenSSL
 # on Windows builds; json to parse GitHub's release list.
@@ -173,30 +170,6 @@ zstd = { version = "0.13", default-features = false }
 # item 30.
 zeroize = { version = "1.8", features = ["zeroize_derive"] }
 
-# ---------------------------------------------------------------------------
-# Desktop-only deps. These crates either don't compile on Android at all
-# (rfd — native file dialog) or have no meaningful mobile equivalent
-# (tauri-plugin-window-state — mobile windows aren't resizable/movable;
-# open — opening a file in the user's "default desktop app" doesn't map to
-# Android's intent system; portable-pty — there's no "local shell" concept
-# in Tauri's Android sandbox). Their call sites in `lib.rs`, `about.rs` and
-# `local_shell.rs` are wrapped in `#[cfg(not(target_os = "android"))]`, so
-# the Android build doesn't need any of these to compile.
-# ---------------------------------------------------------------------------
-[target.'cfg(not(target_os = "android"))'.dependencies]
-tauri-plugin-window-state = "2"
-rfd = "0.14"
-# shellexecute-on-windows: `that_detached` uses ShellExecuteExW instead of
-# `cmd /c start`, which expands %VAR% inside file names (open_guard.rs).
-open = { version = "5.1", features = ["shellexecute-on-windows"] }
-# Local (non-SSH) shell tab. One API for a real PTY on Linux/macOS and
-# ConPTY on Windows 10 1809+, resize-aware — the same crate wezterm itself
-# uses, so this is a well-trodden path rather than hand-rolled platform FFI.
-portable-pty = "0.9.0"
-# Serial consoles (serial.rs): COM ports and /dev ttys as a terminal. Without
-# the default `libudev` feature it lists Linux ports from /sys/class/tty, so
-# no system library is added to the build or the AppImage. MPL-2.0.
-serialport = { version = "4.10", default-features = false }
 # RDP (rdp.rs): Devolutions' IronRDP, pure Rust, MIT OR Apache-2.0, used as
 # its individual crates (the `ironrdp` meta crate lags behind them). No
 # network client is enabled: Kerberos lookups are refused (rdp::NoNetwork),
@@ -227,12 +200,39 @@ ironrdp-cliprdr-format = "0.3"
 png = "0.18"
 # The session's sound (rdp_sound.rs): plain PCM only, played by the window.
 ironrdp-rdpsnd = "0.12"
-# The shared folder (rdp_drive.rs): drive redirection and IronRDP's native
-# backends (nix on Linux and macOS, the windows crate on Windows, versions
-# already built for other crates), behind Solanum's read-only wrapper.
+# The device channel (rdp_drive.rs): with a shared folder on desktop, empty on
+# Android (Windows sends sound only to a client that has it).
 ironrdp-rdpdr = "0.10"
-ironrdp-rdpdr-native = "0.10"
 ironrdp-svc = "0.11"
+
+# ---------------------------------------------------------------------------
+# Desktop-only deps. These crates either don't compile on Android at all
+# (rfd — native file dialog) or have no meaningful mobile equivalent
+# (tauri-plugin-window-state — mobile windows aren't resizable/movable;
+# open — opening a file in the user's "default desktop app" doesn't map to
+# Android's intent system; portable-pty — there's no "local shell" concept
+# in Tauri's Android sandbox). Their call sites in `lib.rs`, `about.rs` and
+# `local_shell.rs` are wrapped in `#[cfg(not(target_os = "android"))]`, so
+# the Android build doesn't need any of these to compile.
+# ---------------------------------------------------------------------------
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri-plugin-window-state = "2"
+rfd = "0.14"
+# shellexecute-on-windows: `that_detached` uses ShellExecuteExW instead of
+# `cmd /c start`, which expands %VAR% inside file names (open_guard.rs).
+open = { version = "5.1", features = ["shellexecute-on-windows"] }
+# Local (non-SSH) shell tab. One API for a real PTY on Linux/macOS and
+# ConPTY on Windows 10 1809+, resize-aware — the same crate wezterm itself
+# uses, so this is a well-trodden path rather than hand-rolled platform FFI.
+portable-pty = "0.9.0"
+# Serial consoles (serial.rs): COM ports and /dev ttys as a terminal. Without
+# the default `libudev` feature it lists Linux ports from /sys/class/tty, so
+# no system library is added to the build or the AppImage. MPL-2.0.
+serialport = { version = "4.10", default-features = false }
+# The shared folder (rdp_drive.rs): IronRDP's native backends (nix on Linux and
+# macOS, the windows crate on Windows, versions already built for other
+# crates), behind Solanum's read-only wrapper. None for Android.
+ironrdp-rdpdr-native = "0.10"
 # Files in the RDP clipboard (rdp_files.rs): the clipboard plugin reads and
 # writes text and pictures only; arboard, which it is built on (same version
 # and features), also reads and writes lists of files.
@@ -244,6 +244,26 @@ arboard = { version = "3.6", features = ["wayland-data-control"] }
 # used but zbus and its async runtime into the Linux build (A-007).
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-opener = "2"
+
+# Folders held open, and files made, renamed and deleted in them without
+# following a link (inside.rs: `openat` and its like). Already built, for RDP's
+# shared folder (ironrdp-rdpdr-native) and russh's locked memory
+# (russh-cryptovec; on Android that alone, without `fs` and `dir`), so this adds
+# no crate.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["dir", "fs"] }
+
+# The same on Windows (`NtCreateFile` relative to a folder's handle). Already
+# built with these features, for RDP's shared folder (ironrdp-rdpdr-native).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
 
 # Linux only: the native "Open this file?" / "Start a local shell?"
 # confirmation (open_guard.rs) is a GTK dialog, modal to the app window, with
@@ -257,6 +277,9 @@ gtk = "0.18"
 # does not depend on how loaded the machine is (A-010). Adds no crate.
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+# Tests only: a file's time set by its path. The app sets one on the open file
+# (`File::set_modified`). Notify builds it either way.
+filetime = "0.2"
 # Tests only: an RSA 1024 key signing a TLS handshake, which ring will not
 # load, to show Solanum refuses it. Both are already built with these features.
 rsa = { version = "0.10", features = ["pkcs1v15"] }
