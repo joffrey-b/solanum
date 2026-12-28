@@ -16,6 +16,9 @@
 //! module paths, the theme and `GDK_BACKEND`. Solanum needs them, a local shell
 //! does not: its programs would load the image's libraries. `undo_appimage`
 //! works out how to take them back out.
+//!
+//! One program is out of reach: zenity, which rfd starts itself for a file
+//! dialog where the desktop has no portal (BACKLOG 51).
 
 #[cfg(not(target_os = "android"))]
 use std::ffi::{OsStr, OsString};

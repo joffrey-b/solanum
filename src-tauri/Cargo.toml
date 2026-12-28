@@ -1,6 +1,6 @@
 [package]
 name = "solanum"
-version = "1.2.0"
+version = "1.2.1"
 description = "Solanum SSH Client"
 authors = ["joffrey-b"]
 license = "GPL-3.0-only"
@@ -217,7 +217,12 @@ ironrdp-svc = "0.11"
 # ---------------------------------------------------------------------------
 [target.'cfg(not(target_os = "android"))'.dependencies]
 tauri-plugin-window-state = "2"
-rfd = "0.14"
+# On Linux the file dialogs go through the desktop portal: since 0.17 rfd talks
+# to it with the system's libdbus (loaded when the first dialog opens; GTK and
+# tao already need it) instead of zbus, and falls back to zenity without a
+# portal. Its `wayland` feature stays off: it only serves dialogs with a parent
+# window, which Solanum never gives one on Linux (RUSTSEC-2026-0717).
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 # shellexecute-on-windows: `that_detached` uses ShellExecuteExW instead of
 # `cmd /c start`, which expands %VAR% inside file names (open_guard.rs).
 open = { version = "5.1", features = ["shellexecute-on-windows"] }
@@ -269,7 +274,7 @@ windows = { version = "0.62.2", features = [
 # confirmation (open_guard.rs) is a GTK dialog, modal to the app window, with
 # Cancel as the default. Tauri already builds exactly this gtk version on
 # Linux, so this adds no new crate. rfd's Linux message dialog is a zenity
-# subprocess that can neither default to Cancel nor turn off Pango markup.
+# subprocess that cannot default to Cancel.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
 

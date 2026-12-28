@@ -16,7 +16,7 @@
 // it holds no date or local path, so --check can compare it byte for byte.
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { filterPlatformArgs } from "./ship-targets.mjs";
@@ -38,6 +38,50 @@ const STANDARD_TEXT_FROM_CRATE = {
   "BSD-3-Clause": ["alloc-no-stdlib", "LICENSE"],
   "BSL-1.0": ["error-code", "LICENSE"],
   "MPL-2.0": ["cssparser", "LICENSE"],
+};
+
+// Licence files below the top folder of a crate or npm package belong to code it
+// copied from somewhere else. Each one is decided on here, by its path in the
+// package: `true` when that code is in what ships, else the reason it is not. One
+// that is not named stops the script, so no package brings such code in unseen.
+const NESTED_LICENCES = {
+  "aws-lc-sys": {
+    "aws-lc/LICENSE": "locked, built for no target",
+    "aws-lc/third_party/fiat/LICENSE": "locked, built for no target",
+  },
+  "libdbus-sys": {
+    "vendor/dbus/COPYING": "the system's libdbus is linked, not this copy",
+    "vendor/dbus/cmake/modules/COPYING-CMAKE-SCRIPTS": "the system's libdbus is linked, not this copy",
+  },
+  "libz-sys": {
+    "src/zlib/LICENSE": "zlibNotice() below takes it from zlib.h",
+    "src/zlib/contrib/dotzlib/LICENSE_1_0.txt": "not compiled",
+    "src/zlib/contrib/minizip/LICENSE.Info-Zip": "not compiled",
+    "src/zlib-ng/LICENSE.md": "not compiled",
+  },
+  petgraph: { "assets/images/LICENSE.md": "pictures of its documentation" },
+  "regex-syntax": { "src/unicode_tables/LICENSE-UNICODE": true },
+  // The portal's window handle, copied from ashpd.
+  rfd: { "src/backend/xdg_desktop_portal/window_identifier/LICENSE": true },
+  ring: {
+    "src/polyfill/once_cell/LICENSE-APACHE": true,
+    "src/polyfill/once_cell/LICENSE-MIT": true,
+    "third_party/fiat/LICENSE": true,
+  },
+  // npm. Its base stylesheet, which the bundle holds, is made from normalize.css.
+  tailwindcss: {
+    "lib/css/LICENSE": true,
+    "lib/value-parser/LICENSE": "part of the build tool, not in the bundle",
+    "src/css/LICENSE": true,
+    "src/value-parser/LICENSE": "part of the build tool, not in the bundle",
+  },
+  tiff: { "tests/COPYRIGHT": "pictures of its tests" },
+  "tracing-core": { "src/spin/LICENSE": "compiled only without its std feature, which is on" },
+  "wayland-protocols": { "protocols/COPYING": true },
+  "zstd-sys": {
+    "zstd/COPYING": "the GPL, offered beside the BSD licence, which is the one taken",
+    "zstd/LICENSE": true,
+  },
 };
 
 const MIT_TEMPLATE = `MIT License
@@ -99,6 +143,25 @@ function licenceFiles(folder) {
     if (text) out.push({ name, text });
   }
   return out;
+}
+
+// The nested licence files of a crate or npm package that cover code in what ships.
+// What npm installed inside a package is a package of its own.
+function nestedLicenceFiles(owner, folder) {
+  const decided = NESTED_LICENCES[owner.name] ?? {};
+  const found = readdirSync(folder, { withFileTypes: true, recursive: true })
+    .filter((e) => e.isFile() && e.parentPath !== folder && LICENCE_FILE.test(e.name) && !NOT_LICENCE_TEXT.test(e.name))
+    .map((e) => relative(folder, join(e.parentPath, e.name)).split(sep).join("/"))
+    .filter((name) => !name.split("/").includes("node_modules"))
+    .sort(byCodeUnit);
+  for (const name of found) {
+    if (!Object.hasOwn(decided, name)) fail(`${owner.name} ${owner.version} has a licence file inside, ${name}: does the code it covers ship? Decide in NESTED_LICENCES.`);
+  }
+  const wanted = Object.keys(decided).filter((name) => decided[name] === true).sort(byCodeUnit);
+  for (const name of wanted) {
+    if (!found.includes(name)) fail(`${owner.name} ${owner.version} no longer has ${name}: find that notice again, or take it out of NESTED_LICENCES.`);
+  }
+  return wanted.map((name) => ({ name, text: clean(readFileSync(join(folder, name), "utf8")) }));
 }
 
 class Texts {
@@ -186,6 +249,7 @@ function standardTextsOf(crate, crates, texts) {
   return numbers;
 }
 
+const nestedLine = (numbers) => `    Also holds code from elsewhere, under ${refs(numbers)}.`;
 const refs = (numbers) => [...new Set(numbers)].sort((a, b) => a - b).map((n) => `[${n}]`).join(" ");
 const withoutEmail = (author) => author.replace(/\s*<[^>]*>/g, "").trim();
 
@@ -199,6 +263,7 @@ function crateSection(crates, texts) {
       const path = join(folder, crate.license_file);
       if (existsSync(path)) files.push({ name: crate.license_file, text: clean(readFileSync(path, "utf8")) });
     }
+    const nested = nestedLicenceFiles(crate, folder).map((f) => texts.add(f.text, `${f.name} of ${crate.name} ${crate.version}`));
     const licence = crate.license ?? `see ${crate.license_file ?? "its source"}`;
     if (files.length) {
       const numbers = files.map((f) => texts.add(f.text, `${f.name} of ${crate.name} ${crate.version}`));
@@ -209,6 +274,7 @@ function crateSection(crates, texts) {
       const authors = (crate.authors ?? []).map(withoutEmail).filter(Boolean).join(", ");
       lines.push(`    Ships no licence file; the standard text is given.${authors ? ` Authors: ${authors}.` : ""}${crate.repository ? ` Source: ${crate.repository}` : ""}`);
     }
+    if (nested.length) lines.push(nestedLine(nested));
   }
   return lines;
 }
@@ -260,6 +326,8 @@ function npmSection(texts) {
     if (!files.length) fail(`${name} ships no licence file: decide what to show for it.`);
     const numbers = files.map((f) => texts.add(f.text, `${f.name} of ${name} ${info.version}`));
     lines.push(`${name} ${info.version}  |  ${info.license}  |  ${refs(numbers)}`);
+    const nested = nestedLicenceFiles({ name, version: info.version }, folder).map((f) => texts.add(f.text, `${f.name} of ${name} ${info.version}`));
+    if (nested.length) lines.push(nestedLine(nested));
     if (name.startsWith("@fontsource/")) {
       const slug = name.slice("@fontsource/".length);
       const copyright = fontCopyright(join(folder, "files", `${slug}-latin-400-normal.woff`));

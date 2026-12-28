@@ -4,6 +4,23 @@ All notable changes to Solanum are documented here.
 
 ---
 
+## [1.2.1]
+
+Solanum 1.2.1 is a maintenance release: on Linux, its file dialogs no longer use a library that a security advisory named just after 1.2.0 came out. It installs over every earlier version, on every system, and opens the same profiles as 1.2.0. If you come from 1.1.4 or older, read the notes of 1.2.0 first: update every computer and phone you use the same profile on.
+
+### Fixed
+
+- **File dialogs on Linux no longer use `zbus`** (RUSTSEC-2026-0724). In every earlier version on Linux, another program running under your account could cut Solanum off from the desktop service that opens its file dialogs, and choosing files, Export and Import could then stop working until you restarted Solanum. Your files, profiles and passwords were not at risk, and the Windows, macOS and Android apps never contained this library. Your desktop still draws the dialogs, as before.
+- **The private key picker on Linux shows keys without an extension**, such as `id_ed25519`. It used to hide them.
+
+### Updated
+
+- **`rfd` 0.18**, the library that opens the file dialogs on Linux, Windows and macOS.
+- **`field-offset` 0.3.8**, because its author withdrew the version 1.2.0 used.
+- **The list of third-party licences** (About > View licences) now has a few copyright notices it lacked, for code that some of Solanum's libraries took from other projects.
+
+---
+
 ## [1.2.0]
 
 Solanum 1.2.0 brings remote desktops to Android, makes file transfers over a fast link much faster, and closes two ways to have files end up in the wrong place: another user of the same computer could turn a transfer towards one of your own folders, and a hostile remote desktop server could slip a start-up file in among the files you saved with "Save to…". It installs over every earlier version, on every system. **Update every computer and phone you use the same profile on**: a profile saved by 1.2.0 does not open in older versions.

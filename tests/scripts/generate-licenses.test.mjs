@@ -55,6 +55,10 @@ function repository(edit = () => {}) {
     "node_modules/@fontsource/mono/LICENSE": "Google Inc.\n\nSIL Open Font License",
     "node_modules/@fontsource/mono/files/mono-latin-400-normal.woff": woff("Copyright 2024 The Real Foundry"),
     "node_modules/tailwindcss/LICENSE": "Tailwind licence",
+    "node_modules/tailwindcss/lib/css/LICENSE": "MIT\n\nCopyright Normalize",
+    "node_modules/tailwindcss/lib/value-parser/LICENSE": "Value parser licence",
+    "node_modules/tailwindcss/src/css/LICENSE": "MIT\n\nCopyright Normalize",
+    "node_modules/tailwindcss/node_modules/inner/LICENSE": "Inner licence",
     "node_modules/vite/LICENSE.md": "Vite licence",
     "src-tauri/gen/android/app/build.gradle.kts":
       'dependencies {\n    implementation("androidx.webkit:webkit:1.14.0")\n    testImplementation("junit:junit:4.13.2")\n}\n',
@@ -262,6 +266,53 @@ test("--check fails on a stale file and on a missing one", () => {
     assert.equal(stale.status, 1);
     assert.match(stale.stderr, /out of date/);
   });
+});
+
+test("code a crate copied from elsewhere keeps its notice", () => {
+  const nested = "src/backend/xdg_desktop_portal/window_identifier/LICENSE";
+  const out = generated((tree, crates) => {
+    crates.push(crate(tree, "rfd", "0.18.0", { LICENSE: "Rfd licence", [nested]: "MIT\n\nCopyright Ashpd" }));
+  });
+  const [, number] = out.match(/^rfd 0\.18\.0 .*\n {4}Also holds code from elsewhere, under \[(\d+)\]\.$/m);
+  assert.ok(out.includes(`[${number}]  ${nested} of rfd 0.18.0`));
+  assert.ok(out.includes("Copyright Ashpd"));
+});
+
+test("npm packages are read the same way, without what npm installed inside them", () => {
+  const out = generated();
+  assert.match(out, /^tailwindcss 3\.0\.0 .*\n {4}Also holds code from elsewhere, under \[\d+\]\.$/m);
+  assert.ok(out.includes("Copyright Normalize"));
+  assert.ok(!out.includes("Value parser licence"));
+  assert.ok(!out.includes("Inner licence"));
+  withRepository(
+    (tree) => { tree["node_modules/react/vendor/LICENSE"] = "Copied licence"; },
+    ({ run }) => {
+      const result = run();
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /react 18\.0\.0 has a licence file inside, vendor\/LICENSE/);
+    },
+  );
+});
+
+test("a nested licence nobody decided on stops the script, and so does one that is gone", () => {
+  const stops = (name, files, message) => withRepository(
+    (tree, crates) => { crates.push(crate(tree, name, "1.0.0", { LICENSE: "Its licence", ...files })); },
+    ({ run }) => {
+      const result = run();
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, message);
+    },
+  );
+  stops("newcomer", { "src/copied/LICENSE-MIT": "MIT" }, /newcomer 1\.0\.0 has a licence file inside, src\/copied\/LICENSE-MIT/);
+  stops("rfd", {}, /rfd 1\.0\.0 no longer has src\/backend/);
+});
+
+test("a nested licence of what does not ship is left out", () => {
+  const out = generated((tree, crates) => {
+    crates.push(crate(tree, "tiff", "0.11.3", { LICENSE: "Tiff licence", "tests/COPYRIGHT": "Test pictures" }));
+  });
+  assert.ok(out.includes("Tiff licence"));
+  assert.ok(!out.includes("Test pictures"));
 });
 
 test("a package that is not installed is an error, not a gap", () => {
